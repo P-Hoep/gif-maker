@@ -113,6 +113,52 @@ impl Default for AppSettings {
     }
 }
 
+/// A crop region in normalized (0–1) coordinates of the displayed
+/// (rotation-corrected) source frame.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CropRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A crop resolved to whole source pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CropRect {
+    /// Converts to pixels for a `width`×`height` source. Returns `None` when
+    /// the crop is invalid or covers (effectively) the whole frame.
+    pub fn to_pixels(&self, width: u32, height: u32) -> Option<PixelCrop> {
+        let values = [self.x, self.y, self.width, self.height];
+        if values.iter().any(|value| !value.is_finite()) || width < 2 || height < 2 {
+            return None;
+        }
+        let w = width as f64;
+        let h = height as f64;
+        let crop_w = ((self.width.clamp(0.0, 1.0) * w).round() as u32).clamp(2, width);
+        let crop_h = ((self.height.clamp(0.0, 1.0) * h).round() as u32).clamp(2, height);
+        let x = ((self.x.clamp(0.0, 1.0) * w).round() as u32).min(width - crop_w);
+        let y = ((self.y.clamp(0.0, 1.0) * h).round() as u32).min(height - crop_h);
+        if crop_w == width && crop_h == height {
+            return None;
+        }
+        Some(PixelCrop {
+            x,
+            y,
+            width: crop_w,
+            height: crop_h,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
@@ -122,6 +168,9 @@ pub struct ExportRequest {
     pub trim_start: f64,
     #[serde(default)]
     pub trim_end: Option<f64>,
+    /// Optional crop, applied before scaling.
+    #[serde(default)]
+    pub crop: Option<CropRect>,
     /// The source GIF for clips converted from a GIF. Used only to name and
     /// place the exported file.
     #[serde(default)]

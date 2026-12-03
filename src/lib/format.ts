@@ -1,4 +1,4 @@
-import type { AppSettings, VideoAsset } from "../types";
+import type { AppSettings, CropRect, VideoAsset } from "../types";
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
@@ -39,13 +39,35 @@ export function formatDimensions(width: number, height: number): string {
   return `${Math.round(width)} × ${Math.round(height)}`;
 }
 
+/** True when a crop covers less than the whole frame. */
+export function isCropActive(crop: CropRect | null | undefined): crop is CropRect {
+  if (!crop) return false;
+  return crop.x > 0.0005 || crop.y > 0.0005 || crop.width < 0.9995 || crop.height < 0.9995;
+}
+
+/** The pixel size of the source after cropping (matches the Rust pipeline). */
+export function croppedSourceSize(
+  video: VideoAsset,
+  crop: CropRect | null | undefined,
+): { width: number; height: number } {
+  const width = Math.max(2, video.width);
+  const height = Math.max(2, video.height);
+  if (!isCropActive(crop)) return { width, height };
+  return {
+    width: Math.max(2, Math.min(width, Math.round(crop.width * width))),
+    height: Math.max(2, Math.min(height, Math.round(crop.height * height))),
+  };
+}
+
 export function outputDimensions(
   video: VideoAsset | null,
   settings: AppSettings,
+  crop?: CropRect | null,
 ): { width: number; height: number } | null {
   if (!video) return null;
-  const sourceWidth = Math.max(2, video.width);
-  const sourceHeight = Math.max(2, video.height);
+  const source = croppedSourceSize(video, crop);
+  const sourceWidth = source.width;
+  const sourceHeight = source.height;
   const desired = settings.width === 0 ? sourceWidth : settings.width;
   const width = Math.max(2, Math.min(desired, sourceWidth, 1600));
   const height = Math.max(2, Math.round((width * sourceHeight) / sourceWidth));

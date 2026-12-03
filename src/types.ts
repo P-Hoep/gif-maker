@@ -55,11 +55,23 @@ export interface TrimRange {
   end: number;
 }
 
+/** A crop region in normalized (0–1) coordinates of the displayed source frame. */
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type CropAspect = "free" | "source" | "1:1" | "4:5" | "16:9" | "9:16";
+
 export interface ExportRequest {
   jobId: string;
   inputPath: string;
   trimStart: number;
   trimEnd: number;
+  /** Optional crop applied before scaling. */
+  crop?: CropRect | null;
   /** The original GIF for clips converted from one; guides the output name and folder. */
   originPath?: string | null;
   settings: AppSettings;

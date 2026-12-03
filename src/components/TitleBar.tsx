@@ -55,7 +55,7 @@ export function TitleBar({ video, saveState }: TitleBarProps) {
             </span>
           </>
         ) : (
-          <span className="titlebar-file is-muted">Untitled loop</span>
+          <span className="titlebar-file is-muted">No clip selected</span>
         )}
       </div>
       <div className="titlebar-spacer" data-tauri-drag-region />

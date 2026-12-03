@@ -1,16 +1,42 @@
+<p align="center"><img src="src-tauri/icons/source.svg" width="72" alt="" /></p>
+
 # Gifsmith
 
-A native macOS app for turning video clips into polished, share-ready GIFs. Built with Rust, [Tauri 2](https://tauri.app), React, and the system FFmpeg.
+Convert video clips to optimized GIFs. Trim, crop, set playback direction, add a caption, and export.
 
-Drop in one or more videos, trim the moment you want, choose how it plays, add a title and credit, and export a palette-optimized GIF without leaving the app.
+Gifsmith ships in two forms:
 
-![Gifsmith](src-tauri/icons/source.png)
+| | Web | macOS |
+|---|---|---|
+| **Where** | **[gifsmith.pages.dev](https://gifsmith.pages.dev)** | Native app (`release/`) |
+| **Engine** | Rust compiled to WebAssembly | Rust + Tauri 2, system FFmpeg |
+| **Install** | None. Files never leave the browser. | Requires FFmpeg |
+| **Source** | [`gifsmith-wasm/`](gifsmith-wasm/) | `src/`, `src-tauri/` |
 
-## Features
+## Web version
+
+The web version is a self-contained Rust/Wasm app with no server and no JavaScript framework. GIF decoding, NeuQuant palette quantization, Sierra/Bayer dithering, and frame-diff encoding all run client-side. It supports MP4, MOV, WebM, OGV (whatever the browser can decode) and GIF input, and includes a sample clip for trying it without a file.
+
+```sh
+cd gifsmith-wasm
+./build.sh                       # cargo build + wasm-bindgen into pkg/
+python3 -m http.server 8080      # then open http://localhost:8080
+cargo test                       # encoder, crop math, round-trip tests
+./deploy.sh                      # build and publish to Cloudflare Pages
+```
+
+Requirements: Rust with the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` matching the version pinned in `gifsmith-wasm/Cargo.toml`. Deploying needs `wrangler` logged in to Cloudflare. See [`gifsmith-wasm/README.md`](gifsmith-wasm/README.md) for details.
+
+## macOS app
+
+The rest of this document covers the native app, which uses the system FFmpeg for broader codec support.
+
+### Features
 
 - **Import your way** — file picker (`⌘O`), folder picker (`⇧⌘O`), GIF picker (`⇧⌘G`), or drag and drop onto the window.
 - **Edit existing GIFs** — import a GIF and Gifsmith converts it back into an editable clip, so you can trim it, change its playback, retitle it, and export a fresh GIF.
 - **Trim** — drag the round-trip handles or use `I` / `O` to set in and out points at the playhead.
+- **Crop** — press `C` (or the **Crop** button) to drag a crop box over the frame. Choose a free crop or lock to Original, 1:1, 4:5, 16:9, or 9:16. Arrow keys nudge the box; `Return` finishes. The preview, output size, and width presets all follow the crop.
 - **Forward, reverse, or boomerang** — reverse playback or play forward-then-back with one click.
 - **Title and credit text** — type a title and credit line, place them at the top or bottom, choose sans or serif, and pick a soft shadow or gradient scrim. A live preview shows the exact placement.
 - **Size and palette controls** — output width (with source-aware presets), frame rate, color count, dithering method (Sierra, Bayer, or none), and frame-diff optimization. Two-pass `palettegen` / `paletteuse` keeps gradients clean and files small.
@@ -18,7 +44,7 @@ Drop in one or more videos, trim the moment you want, choose how it plays, add a
 - **Per-clip results** — switch between imported clips and preview each exported GIF.
 - **Native touches** — macOS overlay title bar, Finder reveal, and export progress that can be cancelled mid-render.
 
-## Requirements
+### Requirements
 
 - macOS 11 or later
 - [FFmpeg](https://ffmpeg.org) (with `ffmpeg` and `ffprobe` on your `PATH`, or in `/opt/homebrew/bin` / `/usr/local/bin`)
@@ -31,7 +57,7 @@ Drop in one or more videos, trim the moment you want, choose how it plays, add a
 
 - For development: Node 20.19+ and Rust 1.77.2+
 
-## Development
+### Development
 
 ```sh
 npm install
@@ -46,7 +72,7 @@ Run the Rust tests (they generate a short test clip with FFmpeg):
 cd src-tauri && cargo test
 ```
 
-## Building the macOS app
+### Building the macOS app
 
 ```sh
 npm run tauri build
@@ -68,18 +94,19 @@ release/Gifsmith.app
 
 The bundle is unsigned, so first launch may require right-click → Open.
 
-## Using Gifsmith
+### Using Gifsmith
 
 1. Import a clip with the **Add** buttons, `⌘O`, or by dropping a video onto the window.
 2. Choose a moment with the trim timeline. Press `Space` to preview, `I` / `O` to set the selection.
-3. Pick **Forward**, **Reverse**, or **Boomerang** under Motion.
-4. Adjust width, frame rate, colors, and dithering. The summary shows the output dimensions, length, and frame count.
-5. Add optional title and credit text.
-6. Choose where to save (the source folder is the default) and press **Export GIF** (`⌘⏎`). Press `Esc` to cancel.
+3. Optionally press `C` to crop to part of the frame.
+4. Pick **Forward**, **Reverse**, or **Boomerang** under Motion.
+5. Adjust width, frame rate, colors, and dithering. The summary shows the output dimensions, length, and frame count.
+6. Add optional title and credit text.
+7. Choose where to save (the source folder is the default) and press **Export GIF** (`⌘⏎`). Press `Esc` to cancel.
 
 Supported inputs: `mp4`, `m4v`, `mov`, `qt`, `mkv`, `webm`, `avi`, `mpg`, `mpeg`, `m2v`, `wmv`, `flv`, `3gp`, and `gif`. If a codec can't be previewed in the webview, Gifsmith still exports it through FFmpeg.
 
-## Settings
+### Settings
 
 Settings are stored as JSON and written atomically after each change:
 
@@ -102,7 +129,8 @@ src-tauri/src/
   media.rs              FFprobe import, thumbnails, folder scanning
   overlay.rs            Title/credit PNG rendering
   settings.rs           Persisted settings
-src-tauri/icons/        App icons (master is source.png; make-icon.py regenerates it)
+src-tauri/icons/        App icons (master is source.svg; regenerate with `npx tauri icon`)
+gifsmith-wasm/          Web version (Rust/Wasm, deployed to Cloudflare Pages)
 ```
 
 ## Notes

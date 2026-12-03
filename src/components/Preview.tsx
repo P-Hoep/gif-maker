@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Crop,
   ExternalLink,
   FileImage,
   Film,
@@ -27,6 +28,8 @@ import {
 import type {
   ActiveJob,
   AppSettings,
+  CropAspect,
+  CropRect,
   ExportResult,
   PreviewMode,
   ToolsStatus,
@@ -39,6 +42,7 @@ import {
   formatBytes,
   formatDimensions,
   formatDuration,
+  isCropActive,
   outputDimensions,
   outputDuration,
 } from "../lib/format";
@@ -53,15 +57,249 @@ const PLAYBACK_META = {
 } as const;
 
 const STAGE_META: Record<string, { title: string; note: string }> = {
-  analyzing: { title: "Building the color palette", note: "Finding the richest colors for this clip" },
-  rendering: { title: "Rendering your GIF", note: "Quantizing frames with the fresh palette" },
-  finalizing: { title: "Finishing touches", note: "Writing the final file" },
+  analyzing: { title: "Analyzing colors", note: "Sampling frames to build the palette" },
+  rendering: { title: "Encoding", note: "Quantizing and writing frames" },
+  finalizing: { title: "Finalizing", note: "Writing the GIF file" },
   done: { title: "All done", note: "Preparing your GIF" },
 };
+
+const FULL_CROP: CropRect = { x: 0, y: 0, width: 1, height: 1 };
+/** Smallest crop edge, in source pixels. */
+const MIN_CROP_PX = 16;
+
+const CROP_ASPECTS: { id: CropAspect; label: string; ratio: number | null }[] = [
+  { id: "free", label: "Free", ratio: null },
+  { id: "source", label: "Original", ratio: null },
+  { id: "1:1", label: "1:1", ratio: 1 },
+  { id: "4:5", label: "4:5", ratio: 4 / 5 },
+  { id: "16:9", label: "16:9", ratio: 16 / 9 },
+  { id: "9:16", label: "9:16", ratio: 9 / 16 },
+];
+
+function aspectRatioFor(aspect: CropAspect, sourceWidth: number, sourceHeight: number): number | null {
+  if (aspect === "free") return null;
+  if (aspect === "source") return sourceWidth / Math.max(1, sourceHeight);
+  return CROP_ASPECTS.find((item) => item.id === aspect)?.ratio ?? null;
+}
+
+/** The largest rectangle of `ratio` (in pixels) centered on the frame. */
+function centeredCrop(ratio: number, sourceWidth: number, sourceHeight: number): CropRect {
+  let width = sourceWidth;
+  let height = width / ratio;
+  if (height > sourceHeight) {
+    height = sourceHeight;
+    width = height * ratio;
+  }
+  const w = width / sourceWidth;
+  const h = height / sourceHeight;
+  return { x: (1 - w) / 2, y: (1 - h) / 2, width: w, height: h };
+}
+
+type CropHandle = "move" | "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+const CROP_HANDLES: Exclude<CropHandle, "move">[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+
+interface PixelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Resizes or moves a crop in source-pixel space, honoring an optional aspect lock. */
+function dragCrop(
+  start: PixelRect,
+  handle: CropHandle,
+  dx: number,
+  dy: number,
+  W: number,
+  H: number,
+  ratio: number | null,
+): PixelRect {
+  const min = Math.min(MIN_CROP_PX, W, H);
+  if (handle === "move") {
+    return {
+      ...start,
+      x: clamp(start.x + dx, 0, W - start.w),
+      y: clamp(start.y + dy, 0, H - start.h),
+    };
+  }
+
+  const left = start.x;
+  const top = start.y;
+  const right = start.x + start.w;
+  const bottom = start.y + start.h;
+  const movesW = handle.includes("w");
+  const movesE = handle.includes("e");
+  const movesN = handle.includes("n");
+  const movesS = handle.includes("s");
+
+  let x0 = movesW ? clamp(left + dx, 0, right - min) : left;
+  let x1 = movesE ? clamp(right + dx, left + min, W) : right;
+  let y0 = movesN ? clamp(top + dy, 0, bottom - min) : top;
+  let y1 = movesS ? clamp(bottom + dy, top + min, H) : bottom;
+
+  if (!ratio) return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+
+  const horizontal = movesW || movesE;
+  const vertical = movesN || movesS;
+  const centerX = (left + right) / 2;
+  const centerY = (top + bottom) / 2;
+
+  // Room available on each axis, given what stays anchored.
+  const roomW = movesW ? right : movesE ? W - left : Math.min(centerX, W - centerX) * 2;
+  const roomH = movesN ? bottom : movesS ? H - top : Math.min(centerY, H - centerY) * 2;
+
+  let w: number;
+  if (horizontal && vertical) {
+    // Corner: follow whichever axis the pointer moved further along.
+    const wantW = x1 - x0;
+    const wantH = y1 - y0;
+    w = wantW / start.w >= wantH / start.h ? wantW : wantH * ratio;
+  } else if (horizontal) {
+    w = x1 - x0;
+  } else {
+    w = (y1 - y0) * ratio;
+  }
+  const minW = Math.max(min, min * ratio);
+  w = clamp(w, Math.min(minW, roomW, roomH * ratio), Math.min(roomW, roomH * ratio));
+  const h = w / ratio;
+
+  x0 = movesW ? right - w : movesE ? left : centerX - w / 2;
+  x1 = x0 + w;
+  y0 = movesN ? bottom - h : movesS ? top : centerY - h / 2;
+  y1 = y0 + h;
+  return { x: clamp(x0, 0, W - w), y: clamp(y0, 0, H - h), w: x1 - x0, h: y1 - y0 };
+}
+
+function CropEditor({
+  crop,
+  sourceWidth,
+  sourceHeight,
+  ratio,
+  onChange,
+}: {
+  crop: CropRect;
+  sourceWidth: number;
+  sourceHeight: number;
+  ratio: number | null;
+  onChange: (crop: CropRect) => void;
+}) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{
+    handle: CropHandle;
+    startX: number;
+    startY: number;
+    rect: PixelRect;
+  } | null>(null);
+
+  const toPixels = (rect: CropRect): PixelRect => ({
+    x: rect.x * sourceWidth,
+    y: rect.y * sourceHeight,
+    w: rect.width * sourceWidth,
+    h: rect.height * sourceHeight,
+  });
+
+  const fromPixels = (rect: PixelRect): CropRect => ({
+    x: rect.x / sourceWidth,
+    y: rect.y / sourceHeight,
+    width: rect.w / sourceWidth,
+    height: rect.h / sourceHeight,
+  });
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = (event.target as HTMLElement).closest<HTMLElement>("[data-crop]");
+    if (!target) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragRef.current = {
+      handle: target.dataset.crop as CropHandle,
+      startX: event.clientX,
+      startY: event.clientY,
+      rect: toPixels(crop),
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const element = rootRef.current;
+    if (!drag || !element) return;
+    const bounds = element.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
+    const dx = ((event.clientX - drag.startX) / bounds.width) * sourceWidth;
+    const dy = ((event.clientY - drag.startY) / bounds.height) * sourceHeight;
+    onChange(fromPixels(dragCrop(drag.rect, drag.handle, dx, dy, sourceWidth, sourceHeight, ratio)));
+  };
+
+  const finishDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const deltas: Record<string, [number, number]> = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    };
+    const delta = deltas[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const step = event.shiftKey ? 10 : 1;
+    onChange(
+      fromPixels(
+        dragCrop(toPixels(crop), "move", delta[0] * step, delta[1] * step, sourceWidth, sourceHeight, null),
+      ),
+    );
+  };
+
+  const pixelWidth = Math.round(crop.width * sourceWidth);
+  const pixelHeight = Math.round(crop.height * sourceHeight);
+
+  return (
+    <div
+      className="crop-editor"
+      ref={rootRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+    >
+      <div
+        className="crop-box"
+        data-crop="move"
+        role="group"
+        aria-label={`Crop area, ${pixelWidth} by ${pixelHeight} pixels. Use arrow keys to move it.`}
+        tabIndex={0}
+        onKeyDown={handleKeyDown}
+        style={{
+          left: `${crop.x * 100}%`,
+          top: `${crop.y * 100}%`,
+          width: `${crop.width * 100}%`,
+          height: `${crop.height * 100}%`,
+        }}
+      >
+        <span className="crop-grid" aria-hidden="true" />
+        {CROP_HANDLES.map((handle) => (
+          <span key={handle} className={`crop-handle is-${handle}`} data-crop={handle} />
+        ))}
+        <span className="crop-size">
+          {pixelWidth} × {pixelHeight}
+        </span>
+      </div>
+    </div>
+  );
+}
 
 interface PreviewProps {
   video: VideoAsset | null;
   trim: TrimRange | null;
+  crop: CropRect | null;
   settings: AppSettings;
   mode: PreviewMode;
   result: ExportResult | null;
@@ -70,6 +308,7 @@ interface PreviewProps {
   importing: boolean;
   onModeChange: (mode: PreviewMode) => void;
   onTrimChange: (trim: TrimRange) => void;
+  onCropChange: (crop: CropRect | null) => void;
   onImportFiles: () => void;
   onImportFolder: () => void;
   onImportGifs: () => void;
@@ -309,33 +548,12 @@ function EmptyStage({
   return (
     <div className="empty-stage">
       <div className="empty-art" aria-hidden="true">
-        <span className="empty-glow" />
-        <span className="empty-card empty-card-back">
-          <span />
-          <span />
-        </span>
-        <span className="empty-card empty-card-mid" />
-        <span className="empty-card empty-card-front">
-          <BrandMark size={54} />
-          <span className="empty-play">
-            <Play size={13} fill="currentColor" />
-          </span>
-        </span>
-        <span className="empty-loop-chip">
-          <Repeat2 size={12} />
-          loop
-        </span>
-        <span className="empty-spark is-one" />
-        <span className="empty-spark is-two" />
+        <BrandMark size={44} />
       </div>
 
-      <p className="empty-kicker">VIDEO TO GIF</p>
-      <h1 className="empty-title">
-        Make a moment <em>loop.</em>
-      </h1>
+      <h1 className="empty-title">Turn video into GIFs</h1>
       <p className="empty-description">
-        Drop a clip anywhere, or bring one in. Trim it, add a title, and make a GIF worth
-        sending.
+        Drop a clip anywhere to start. Trim, crop, caption, and export an optimized GIF.
       </p>
 
       <div className="empty-actions">
@@ -418,6 +636,7 @@ function JobCard({ job, onCancel }: { job: ActiveJob; onCancel: () => void }) {
 export function Preview({
   video,
   trim,
+  crop,
   settings,
   mode,
   result,
@@ -426,6 +645,7 @@ export function Preview({
   importing,
   onModeChange,
   onTrimChange,
+  onCropChange,
   onImportFiles,
   onImportFolder,
   onImportGifs,
@@ -439,6 +659,8 @@ export function Preview({
   const [currentTime, setCurrentTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [mediaError, setMediaError] = useState(false);
+  const [cropEditing, setCropEditing] = useState(false);
+  const [cropAspect, setCropAspect] = useState<CropAspect>("free");
 
   const duration = Math.max(0, video?.duration ?? 0);
   const safeTrim = useMemo<TrimRange>(() => {
@@ -449,7 +671,12 @@ export function Preview({
 
   const showResult = mode === "result" && result !== null;
   const playback = PLAYBACK_META[settings.playback];
-  const outSize = outputDimensions(video, settings);
+  const outSize = outputDimensions(video, settings, crop);
+  const sourceWidth = Math.max(2, video?.width ?? 2);
+  const sourceHeight = Math.max(2, video?.height ?? 2);
+  const cropActive = isCropActive(crop);
+  const editingCrop = cropEditing && Boolean(video) && !showResult && !job;
+  const cropRatio = aspectRatioFor(cropAspect, sourceWidth, sourceHeight);
   const trimLength = Math.max(0, safeTrim.end - safeTrim.start);
 
   useEffect(() => {
@@ -465,6 +692,8 @@ export function Preview({
   useEffect(() => {
     setPlaying(false);
     setMediaError(false);
+    setCropEditing(false);
+    setCropAspect("free");
     setCurrentTime(safeTrim.start);
     const element = videoRef.current;
     if (!element) return;
@@ -495,8 +724,58 @@ export function Preview({
     if (mode === "result") {
       videoRef.current?.pause();
       setPlaying(false);
+      setCropEditing(false);
     }
   }, [mode]);
+
+  useEffect(() => {
+    if (job) setCropEditing(false);
+  }, [job]);
+
+  const toggleCropEditing = useCallback(() => {
+    if (!video || job) return;
+    setCropEditing((current) => !current);
+  }, [video, job]);
+
+  const chooseCropAspect = useCallback(
+    (aspect: CropAspect) => {
+      setCropAspect(aspect);
+      const ratio = aspectRatioFor(aspect, sourceWidth, sourceHeight);
+      if (ratio === null) return;
+      if (aspect === "source") {
+        onCropChange(null);
+        return;
+      }
+      // Fit the new ratio inside the current crop, keeping its center.
+      const current = crop ?? FULL_CROP;
+      const centerX = (current.x + current.width / 2) * sourceWidth;
+      const centerY = (current.y + current.height / 2) * sourceHeight;
+      let width = current.width * sourceWidth;
+      let height = width / ratio;
+      if (height > current.height * sourceHeight) {
+        height = current.height * sourceHeight;
+        width = height * ratio;
+      }
+      if (width < MIN_CROP_PX * 2 || height < MIN_CROP_PX * 2) {
+        onCropChange(centeredCrop(ratio, sourceWidth, sourceHeight));
+        return;
+      }
+      const x = clamp(centerX - width / 2, 0, sourceWidth - width);
+      const y = clamp(centerY - height / 2, 0, sourceHeight - height);
+      onCropChange({
+        x: x / sourceWidth,
+        y: y / sourceHeight,
+        width: width / sourceWidth,
+        height: height / sourceHeight,
+      });
+    },
+    [crop, sourceWidth, sourceHeight, onCropChange],
+  );
+
+  const resetCrop = useCallback(() => {
+    setCropAspect("free");
+    onCropChange(null);
+  }, [onCropChange]);
 
   const seekTo = useCallback(
     (time: number) => {
@@ -621,7 +900,17 @@ export function Preview({
       }
       if (!video || mode !== "source") return;
 
-      if (event.code === "Space") {
+      if (cropEditing && (event.key === "Enter" || event.key === "Escape")) {
+        event.preventDefault();
+        setCropEditing(false);
+        return;
+      }
+
+      if (event.key.toLowerCase() === "c" && !job) {
+        event.preventDefault();
+        pausePreview();
+        toggleCropEditing();
+      } else if (event.code === "Space") {
         event.preventDefault();
         togglePlay();
       } else if (event.key.toLowerCase() === "i") {
@@ -636,13 +925,37 @@ export function Preview({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [video, mode, togglePlay, pausePreview, setInPoint, setOutPoint]);
+  }, [
+    video,
+    mode,
+    job,
+    cropEditing,
+    togglePlay,
+    pausePreview,
+    setInPoint,
+    setOutPoint,
+    toggleCropEditing,
+  ]);
 
   const aspect = useMemo(() => {
     if (showResult && result) return result.width / Math.max(1, result.height);
+    if (video && cropActive && crop && !editingCrop) {
+      return (crop.width * sourceWidth) / Math.max(1, crop.height * sourceHeight);
+    }
     if (video) return video.width / Math.max(1, video.height);
     return 16 / 9;
-  }, [showResult, result, video]);
+  }, [showResult, result, video, crop, cropActive, editingCrop, sourceWidth, sourceHeight]);
+
+  // While a crop is applied (and not being edited), enlarge the source so only the crop shows.
+  const viewportStyle = useMemo(() => {
+    if (!crop || !cropActive || editingCrop) return undefined;
+    return {
+      left: `${(-crop.x / crop.width) * 100}%`,
+      top: `${(-crop.y / crop.height) * 100}%`,
+      width: `${100 / crop.width}%`,
+      height: `${100 / crop.height}%`,
+    };
+  }, [crop, cropActive, editingCrop]);
 
   const frame = useMemo(() => {
     if (stageSize.width <= 0 || stageSize.height <= 0) return { width: 0, height: 0 };
@@ -723,6 +1036,7 @@ export function Preview({
           >
             {!showResult && (
               <>
+                <div className="crop-viewport" style={viewportStyle}>
                 <video
                   key={video.path}
                   ref={videoRef}
@@ -766,10 +1080,21 @@ export function Preview({
                     </div>
                   </div>
                 )}
+                </div>
 
-                <TextOverlay settings={settings} height={frame.height} />
+                {editingCrop ? (
+                  <CropEditor
+                    crop={crop ?? FULL_CROP}
+                    sourceWidth={sourceWidth}
+                    sourceHeight={sourceHeight}
+                    ratio={cropRatio}
+                    onChange={onCropChange}
+                  />
+                ) : (
+                  <TextOverlay settings={settings} height={frame.height} />
+                )}
 
-                {!playing && !mediaError && !job && (
+                {!playing && !mediaError && !job && !editingCrop && (
                   <button
                     type="button"
                     className="stage-play-button"
@@ -780,10 +1105,11 @@ export function Preview({
                   </button>
                 )}
 
-                {!job && (
+                {!job && !editingCrop && (
                   <span className="stage-badge">
                     <span className="stage-badge-dot" />
                     {trimmed ? `${formatDuration(trimLength, true)} selection` : formatDuration(duration)}
+                    {cropActive && " · cropped"}
                   </span>
                 )}
               </>
@@ -889,7 +1215,75 @@ export function Preview({
                 Reset
               </button>
             </div>
-            <span className="transport-hint">Click or drag the timeline to scrub</span>
+            <div className="trim-tools crop-tools">
+              {editingCrop ? (
+                <>
+                  <span className="trim-tools-label">
+                    <Crop size={12} />
+                    Crop
+                  </span>
+                  <div className="crop-aspects" role="radiogroup" aria-label="Crop aspect ratio">
+                    {CROP_ASPECTS.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={cropAspect === item.id}
+                        className={`crop-aspect${cropAspect === item.id ? " is-active" : ""}`}
+                        onClick={() => chooseCropAspect(item.id)}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={resetCrop}
+                    disabled={!cropActive}
+                    title="Use the whole frame"
+                  >
+                    <RotateCcw size={11} />
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button is-strong"
+                    onClick={() => setCropEditing(false)}
+                    title="Finish cropping (Return)"
+                  >
+                    <Check size={11} />
+                    Done
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={`text-button${cropActive ? " is-strong" : ""}`}
+                    onClick={() => {
+                      pausePreview();
+                      toggleCropEditing();
+                    }}
+                    title="Crop to a section of the frame (C)"
+                  >
+                    <Crop size={11} />
+                    {cropActive ? "Edit crop" : "Crop"} <kbd>C</kbd>
+                  </button>
+                  {cropActive && (
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={resetCrop}
+                      title="Remove the crop"
+                    >
+                      <RotateCcw size={11} />
+                      Clear
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -901,7 +1295,7 @@ export function Preview({
               <Check size={15} strokeWidth={2.6} />
             </span>
             <div className="result-copy">
-              <strong>Your GIF is ready</strong>
+              <strong>GIF exported</strong>
               <span title={result.outputPath}>
                 {result.fileName} · {formatDimensions(result.width, result.height)} ·{" "}
                 {formatDuration(result.duration, true)} · {formatBytes(result.fileSize)}

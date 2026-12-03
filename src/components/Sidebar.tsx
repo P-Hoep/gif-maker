@@ -135,7 +135,7 @@ export function Sidebar({
             <div className="library-empty-mark">
               <Film size={22} strokeWidth={1.35} />
             </div>
-            <p>Nothing here yet.</p>
+            <p>No clips yet</p>
             <span>Drop a video or GIF in, or add one with the buttons above.</span>
           </div>
         ) : (

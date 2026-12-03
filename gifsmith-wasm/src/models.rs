@@ -1,0 +1,725 @@
+use serde::{Deserialize, Serialize};
+
+pub const MIN_TRIM_GAP: f64 = 0.1;
+pub const MIN_CROP_PX: f64 = 16.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaybackMode {
+    Forward,
+    Reverse,
+    Boomerang,
+}
+
+impl PlaybackMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Forward => "Forward",
+            Self::Reverse => "Reverse",
+            Self::Boomerang => "Boomerang",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Reverse => "reverse",
+            Self::Boomerang => "boomerang",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "reverse" => Self::Reverse,
+            "boomerang" => Self::Boomerang,
+            _ => Self::Forward,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DitherMode {
+    Sierra,
+    Bayer,
+    None,
+}
+
+impl DitherMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sierra => "sierra",
+            Self::Bayer => "bayer",
+            Self::None => "none",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "bayer" => Self::Bayer,
+            "none" => Self::None,
+            _ => Self::Sierra,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TitlePosition {
+    Top,
+    Bottom,
+}
+
+impl TitlePosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "bottom" => Self::Bottom,
+            _ => Self::Top,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TextStyle {
+    Shadow,
+    Scrim,
+}
+
+impl TextStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shadow => "shadow",
+            Self::Scrim => "scrim",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "scrim" => Self::Scrim,
+            _ => Self::Shadow,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Typeface {
+    Sans,
+    Serif,
+}
+
+impl Typeface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sans => "sans",
+            Self::Serif => "serif",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "serif" => Self::Serif,
+            _ => Self::Sans,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropAspect {
+    Free,
+    Source,
+    Square,
+    FourFive,
+    SixteenNine,
+    NineSixteen,
+}
+
+impl CropAspect {
+    pub const ALL: [CropAspect; 6] = [
+        Self::Free,
+        Self::Source,
+        Self::Square,
+        Self::FourFive,
+        Self::SixteenNine,
+        Self::NineSixteen,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Source => "source",
+            Self::Square => "1:1",
+            Self::FourFive => "4:5",
+            Self::SixteenNine => "16:9",
+            Self::NineSixteen => "9:16",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Source => "Original",
+            Self::Square => "1:1",
+            Self::FourFive => "4:5",
+            Self::SixteenNine => "16:9",
+            Self::NineSixteen => "9:16",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "source" => Self::Source,
+            "1:1" => Self::Square,
+            "4:5" => Self::FourFive,
+            "16:9" => Self::SixteenNine,
+            "9:16" => Self::NineSixteen,
+            _ => Self::Free,
+        }
+    }
+
+    pub fn ratio(self, source_width: f64, source_height: f64) -> Option<f64> {
+        match self {
+            Self::Free => None,
+            Self::Source => Some(source_width / source_height.max(1.0)),
+            Self::Square => Some(1.0),
+            Self::FourFive => Some(4.0 / 5.0),
+            Self::SixteenNine => Some(16.0 / 9.0),
+            Self::NineSixteen => Some(9.0 / 16.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub playback: PlaybackMode,
+    pub width: u32,
+    pub fps: u32,
+    pub colors: u32,
+    pub dither: DitherMode,
+    pub loop_forever: bool,
+    pub optimize: bool,
+    pub title_text: String,
+    pub credit_text: String,
+    pub title_position: TitlePosition,
+    pub text_style: TextStyle,
+    pub typeface: Typeface,
+    pub text_scale: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            playback: PlaybackMode::Forward,
+            width: 640,
+            fps: 15,
+            colors: 160,
+            dither: DitherMode::Sierra,
+            loop_forever: true,
+            optimize: true,
+            title_text: String::new(),
+            credit_text: String::new(),
+            title_position: TitlePosition::Top,
+            text_style: TextStyle::Shadow,
+            typeface: Typeface::Sans,
+            text_scale: 100,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn normalized(&self) -> Self {
+        let mut s = self.clone();
+        s.width = s.width.clamp(0, 1600);
+        s.fps = s.fps.clamp(5, 30);
+        s.colors = s.colors.clamp(8, 256);
+        s.text_scale = s.text_scale.clamp(50, 160);
+        s.title_text = limit_chars(&s.title_text, 160);
+        s.credit_text = limit_chars(&s.credit_text, 160);
+        s
+    }
+}
+
+fn limit_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrimRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl CropRect {
+    pub const FULL: CropRect = CropRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    pub fn is_active(&self) -> bool {
+        self.x > 0.0005 || self.y > 0.0005 || self.width < 0.9995 || self.height < 0.9995
+    }
+
+    pub fn to_pixels(&self, width: u32, height: u32) -> Option<PixelCrop> {
+        let values = [self.x, self.y, self.width, self.height];
+        if values.iter().any(|v| !v.is_finite()) || width < 2 || height < 2 {
+            return None;
+        }
+        let w = width as f64;
+        let h = height as f64;
+        let crop_w = ((self.width.clamp(0.0, 1.0) * w).round() as u32).clamp(2, width);
+        let crop_h = ((self.height.clamp(0.0, 1.0) * h).round() as u32).clamp(2, height);
+        let x = ((self.x.clamp(0.0, 1.0) * w).round() as u32).min(width - crop_w);
+        let y = ((self.y.clamp(0.0, 1.0) * h).round() as u32).min(height - crop_h);
+        if crop_w == width && crop_h == height {
+            return None;
+        }
+        Some(PixelCrop {
+            x,
+            y,
+            width: crop_w,
+            height: crop_h,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub fn centered_crop(ratio: f64, source_width: f64, source_height: f64) -> CropRect {
+    let mut width = source_width;
+    let mut height = width / ratio;
+    if height > source_height {
+        height = source_height;
+        width = height * ratio;
+    }
+    let w = width / source_width;
+    let h = height / source_height;
+    CropRect {
+        x: (1.0 - w) / 2.0,
+        y: (1.0 - h) / 2.0,
+        width: w,
+        height: h,
+    }
+}
+
+pub fn drag_crop(
+    start: PixelRect,
+    handle: &str,
+    dx: f64,
+    dy: f64,
+    total_w: f64,
+    total_h: f64,
+    ratio: Option<f64>,
+) -> PixelRect {
+    let min = MIN_CROP_PX.min(total_w).min(total_h);
+    if handle == "move" {
+        return PixelRect {
+            x: (start.x + dx).clamp(0.0, (total_w - start.w).max(0.0)),
+            y: (start.y + dy).clamp(0.0, (total_h - start.h).max(0.0)),
+            w: start.w,
+            h: start.h,
+        };
+    }
+
+    let left = start.x;
+    let top = start.y;
+    let right = start.x + start.w;
+    let bottom = start.y + start.h;
+    let moves_w = handle.contains('w');
+    let moves_e = handle.contains('e');
+    let moves_n = handle.contains('n');
+    let moves_s = handle.contains('s');
+
+    let mut x0 = if moves_w {
+        (left + dx).clamp(0.0, (right - min).max(0.0))
+    } else {
+        left
+    };
+    let mut x1 = if moves_e {
+        (right + dx).clamp((left + min).min(total_w), total_w)
+    } else {
+        right
+    };
+    let mut y0 = if moves_n {
+        (top + dy).clamp(0.0, (bottom - min).max(0.0))
+    } else {
+        top
+    };
+    let mut y1 = if moves_s {
+        (bottom + dy).clamp((top + min).min(total_h), total_h)
+    } else {
+        bottom
+    };
+
+    let Some(r) = ratio else {
+        return PixelRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+    };
+
+    let horizontal = moves_w || moves_e;
+    let vertical = moves_n || moves_s;
+    let center_x = (left + right) / 2.0;
+    let center_y = (top + bottom) / 2.0;
+
+    let room_w = if moves_w {
+        right
+    } else if moves_e {
+        total_w - left
+    } else {
+        center_x.min(total_w - center_x) * 2.0
+    };
+    let room_h = if moves_n {
+        bottom
+    } else if moves_s {
+        total_h - top
+    } else {
+        center_y.min(total_h - center_y) * 2.0
+    };
+
+    let mut w = if horizontal && vertical {
+        let want_w = x1 - x0;
+        let want_h = y1 - y0;
+        if want_w / start.w.max(1.0) >= want_h / start.h.max(1.0) {
+            want_w
+        } else {
+            want_h * r
+        }
+    } else if horizontal {
+        x1 - x0
+    } else {
+        (y1 - y0) * r
+    };
+
+    let min_w = min.max(min * r);
+    let max_w = room_w.min(room_h * r);
+    w = w.clamp(min_w.min(max_w), max_w);
+    let h = w / r;
+
+    x0 = if moves_w {
+        right - w
+    } else if moves_e {
+        left
+    } else {
+        center_x - w / 2.0
+    };
+    x1 = x0 + w;
+    y0 = if moves_n {
+        bottom - h
+    } else if moves_s {
+        top
+    } else {
+        center_y - h / 2.0
+    };
+    y1 = y0 + h;
+
+    PixelRect {
+        x: x0.clamp(0.0, (total_w - w).max(0.0)),
+        y: y0.clamp(0.0, (total_h - h).max(0.0)),
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedGifFrame {
+    pub rgba: Vec<u8>,
+    pub delay_cs: u16,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaSource {
+    Video {
+        object_url: String,
+    },
+    Gif {
+        frames: Vec<DecodedGifFrame>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipAsset {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    pub extension: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub codec: String,
+    pub file_size: u64,
+    pub thumbnail: Option<String>,
+    pub source: MediaSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportResult {
+    pub blob_url: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration: f64,
+    pub frame_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveJob {
+    pub id: String,
+    pub stage: String,
+    pub percent: Option<f64>,
+    pub message: String,
+    pub cancelling: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Source,
+    Result,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveState {
+    Idle,
+    Saving,
+    Saved,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Error,
+    Info,
+}
+
+impl ToastKind {
+    pub fn class_name(self) -> &'static str {
+        match self {
+            Self::Success => "toast-success",
+            Self::Error => "toast-error",
+            Self::Info => "toast-info",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+pub fn cropped_source_size(width: u32, height: u32, crop: Option<CropRect>) -> (u32, u32) {
+    let w = width.max(2);
+    let h = height.max(2);
+    match crop.and_then(|c| c.to_pixels(w, h)) {
+        Some(p) => (p.width, p.height),
+        None => (w, h),
+    }
+}
+
+pub fn output_dimensions(
+    source_width: u32,
+    source_height: u32,
+    settings: &AppSettings,
+    crop: Option<CropRect>,
+) -> (u32, u32) {
+    let (cw, ch) = cropped_source_size(source_width, source_height, crop);
+    let desired = if settings.width == 0 {
+        cw
+    } else {
+        settings.width.min(cw)
+    };
+    let width = desired.clamp(2, 1600).min(cw).max(2);
+    let height = ((width as f64 * ch as f64 / cw as f64).round().max(2.0)) as u32;
+    (width, height.min(3200))
+}
+
+pub fn output_duration(trim: TrimRange, playback: PlaybackMode) -> f64 {
+    let base = (trim.end - trim.start).max(0.0);
+    if playback == PlaybackMode::Boomerang {
+        base * 2.0
+    } else {
+        base
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 KB".to_string();
+    }
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let formatted = if unit == 0 {
+        format!("{:.0}", value)
+    } else if value >= 10.0 {
+        format!("{:.1}", value)
+    } else {
+        format!("{:.2}", value)
+    };
+    let trimmed = if formatted.contains('.') {
+        formatted.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &formatted
+    };
+    format!("{} {}", trimmed, UNITS[unit])
+}
+
+pub fn format_duration(seconds: f64, tenths: bool) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return if tenths {
+            "0:00.0".to_string()
+        } else {
+            "0:00".to_string()
+        };
+    }
+    let total_tenths = (seconds * 10.0).round() as u64;
+    let whole = total_tenths / 10;
+    let tenth = total_tenths % 10;
+    let hours = whole / 3600;
+    let minutes = (whole % 3600) / 60;
+    let secs = whole % 60;
+    if hours > 0 {
+        if tenths {
+            format!("{hours}:{minutes:02}:{secs:02}.{tenth}")
+        } else {
+            format!("{hours}:{minutes:02}:{secs:02}")
+        }
+    } else if tenths {
+        format!("{minutes}:{secs:02}.{tenth}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+pub fn format_dimensions(width: u32, height: u32) -> String {
+    format!("{width} × {height}")
+}
+
+pub fn safe_stem(file_name: &str) -> String {
+    let raw = match file_name.rfind('.') {
+        Some(idx) if idx > 0 => &file_name[..idx],
+        _ => file_name,
+    };
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '\0' => '-',
+            other => other,
+        })
+        .take(100)
+        .collect();
+    let trimmed = cleaned.trim_matches(|ch: char| ch.is_whitespace() || ch == '.');
+    if trimmed.is_empty() {
+        "clip".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_resolves_to_pixels() {
+        assert_eq!(CropRect::FULL.to_pixels(480, 270), None);
+
+        let half = CropRect {
+            x: 0.5,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        assert_eq!(
+            half.to_pixels(480, 270),
+            Some(PixelCrop {
+                x: 240,
+                y: 68,
+                width: 240,
+                height: 135,
+            })
+        );
+
+        let wild = CropRect {
+            x: 0.9,
+            y: 0.9,
+            width: 0.5,
+            height: 0.5,
+        };
+        let px = wild.to_pixels(100, 100).expect("valid crop");
+        assert!(px.x + px.width <= 100);
+        assert!(px.y + px.height <= 100);
+    }
+
+    #[test]
+    fn output_dimensions_follow_crop_and_source() {
+        let mut settings = AppSettings::default();
+        settings.width = 0;
+        let crop = Some(CropRect {
+            x: 0.25,
+            y: 0.0,
+            width: 0.5,
+            height: 1.0,
+        });
+        assert_eq!(output_dimensions(480, 270, &settings, crop), (240, 270));
+
+        settings.width = 320;
+        assert_eq!(output_dimensions(480, 270, &settings, None), (320, 180));
+    }
+
+    #[test]
+    fn formatting_helpers_match_expected() {
+        assert_eq!(format_bytes(0), "0 KB");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_duration(4.8, true), "0:04.8");
+        assert_eq!(format_duration(65.0, false), "1:05");
+        assert_eq!(safe_stem("vacation.clip.mp4"), "vacation.clip");
+    }
+}

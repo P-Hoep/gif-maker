@@ -4,6 +4,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveJob,
   AppSettings,
+  CropRect,
   ExportResult,
   ImportOutcome,
   PreviewMode,
@@ -36,6 +37,7 @@ import {
   clamp,
   conciseError,
   formatBytes,
+  isCropActive,
   readError,
 } from "./lib/format";
 import { TitleBar } from "./components/TitleBar";
@@ -126,6 +128,7 @@ export default function App() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [trims, setTrims] = useState<Record<string, TrimRange>>({});
+  const [crops, setCrops] = useState<Record<string, CropRect>>({});
   const [results, setResults] = useState<Record<string, ExportResult>>({});
   const [previewMode, setPreviewMode] = useState<PreviewMode>("source");
   const [importing, setImporting] = useState(false);
@@ -153,6 +156,8 @@ export default function App() {
     if (!selectedVideo) return null;
     return trims[selectedVideo.path] ?? { start: 0, end: selectedVideo.duration };
   }, [selectedVideo, trims]);
+
+  const crop = selectedVideo ? (crops[selectedVideo.path] ?? null) : null;
 
   const result = selectedVideo ? (results[selectedVideo.path] ?? null) : null;
 
@@ -550,6 +555,11 @@ export default function App() {
         delete copy[path];
         return copy;
       });
+      setCrops((current) => {
+        const copy = { ...current };
+        delete copy[path];
+        return copy;
+      });
       setResults((current) => {
         const copy = { ...current };
         delete copy[path];
@@ -583,6 +593,31 @@ export default function App() {
       const start = clamp(next.start, 0, Math.max(0, selectedVideo.duration - MIN_TRIM));
       const end = clamp(next.end, start + MIN_TRIM, selectedVideo.duration);
       setTrims((current) => ({ ...current, [selectedVideo.path]: { start, end } }));
+      setPreviewMode((current) => (current === "result" ? "source" : current));
+    },
+    [selectedVideo],
+  );
+
+  const handleCropChange = useCallback(
+    (next: CropRect | null) => {
+      if (!selectedVideo || activeJobRef.current) return;
+      const path = selectedVideo.path;
+      setCrops((current) => {
+        const copy = { ...current };
+        if (next && isCropActive(next)) {
+          const width = clamp(next.width, 0.02, 1);
+          const height = clamp(next.height, 0.02, 1);
+          copy[path] = {
+            x: clamp(next.x, 0, 1 - width),
+            y: clamp(next.y, 0, 1 - height),
+            width,
+            height,
+          };
+        } else {
+          delete copy[path];
+        }
+        return copy;
+      });
       setPreviewMode((current) => (current === "result" ? "source" : current));
     },
     [selectedVideo],
@@ -646,6 +681,7 @@ export default function App() {
         inputPath,
         trimStart: currentTrim.start,
         trimEnd: currentTrim.end,
+        crop: crops[selectedVideo.path] ?? null,
         originPath: selectedVideo.originPath,
         settings,
       });
@@ -653,7 +689,7 @@ export default function App() {
       setPreviewMode("result");
       addToast({
         kind: "success",
-        title: "Your GIF is ready",
+        title: "Export complete",
         detail: `${exported.fileName} · ${formatBytes(exported.fileSize)}`,
       });
     } catch (error) {
@@ -675,7 +711,7 @@ export default function App() {
       if (activeJobRef.current === jobId) activeJobRef.current = null;
       setJob((current) => (current?.id === jobId ? null : current));
     }
-  }, [selectedVideo, tools, trims, settings, addToast]);
+  }, [selectedVideo, tools, trims, crops, settings, addToast]);
 
   const handleCancelExport = useCallback(async () => {
     if (!activeJobRef.current || !job || job.cancelling) return;
@@ -768,6 +804,7 @@ export default function App() {
           <Preview
             video={selectedVideo}
             trim={trim}
+            crop={crop}
             settings={settings}
             mode={previewMode}
             result={result}
@@ -776,6 +813,7 @@ export default function App() {
             importing={importing}
             onModeChange={setPreviewMode}
             onTrimChange={handleTrimChange}
+            onCropChange={handleCropChange}
             onImportFiles={() => void handleImportFiles()}
             onImportFolder={() => void handleImportFolder()}
             onImportGifs={() => void handleImportGifs()}
@@ -789,6 +827,7 @@ export default function App() {
           settings={settings}
           video={selectedVideo}
           trim={trim}
+          crop={crop}
           tools={tools}
           job={job}
           checkingTools={checkingTools}

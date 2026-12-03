@@ -2,7 +2,7 @@
   "name": "gifsmith",
   "private": true,
   "version": "1.0.0",
-  "description": "Turn videos into beautiful, share-ready GIFs.",
+  "description": "Convert video clips to optimized GIFs.",
   "type": "module",
   "scripts": {
     "dev": "vite",

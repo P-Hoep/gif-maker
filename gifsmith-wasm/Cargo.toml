@@ -1,0 +1,60 @@
+[package]
+name = "gifsmith-wasm"
+version = "1.0.0"
+edition = "2021"
+description = "Gifsmith for the web: convert video clips to optimized GIFs entirely in the browser."
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+web-sys = { version = "=0.3.107", features = [
+  "Blob",
+  "BlobPropertyBag",
+  "CanvasGradient",
+  "CanvasRenderingContext2d",
+  "CssStyleDeclaration",
+  "DataTransfer",
+  "Document",
+  "DomRect",
+  "DomTokenList",
+  "DragEvent",
+  "Element",
+  "Event",
+  "EventTarget",
+  "File",
+  "FileList",
+  "HtmlAnchorElement",
+  "HtmlButtonElement",
+  "HtmlCanvasElement",
+  "HtmlElement",
+  "HtmlImageElement",
+  "HtmlInputElement",
+  "HtmlTextAreaElement",
+  "HtmlVideoElement",
+  "ImageData",
+  "KeyboardEvent",
+  "MouseEvent",
+  "Node",
+  "NodeList",
+  "PointerEvent",
+  "Storage",
+  "TextMetrics",
+  "Url",
+  "Window",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gif = "0.13"
+color_quant = "1.1"
+console_error_panic_hook = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

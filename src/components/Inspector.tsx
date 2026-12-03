@@ -7,12 +7,13 @@ import {
   LoaderCircle,
   RefreshCw,
   Repeat2,
-  Sparkles,
+  Download,
   X,
 } from "lucide-react";
 import type {
   ActiveJob,
   AppSettings,
+  CropRect,
   DitherMode,
   PlaybackMode,
   TextStyle,
@@ -25,8 +26,10 @@ import type {
 import {
   clamp,
   compactPath,
+  croppedSourceSize,
   formatDimensions,
   formatDuration,
+  isCropActive,
   outputDimensions,
   outputDuration,
 } from "../lib/format";
@@ -36,6 +39,7 @@ interface InspectorProps {
   settings: AppSettings;
   video: VideoAsset | null;
   trim: TrimRange | null;
+  crop: CropRect | null;
   tools: ToolsStatus | null;
   job: ActiveJob | null;
   checkingTools: boolean;
@@ -52,14 +56,17 @@ const WIDTH_PRESETS = [320, 480, 640, 960];
 function WidthControl({
   settings,
   video,
+  crop,
   onChange,
 }: {
   settings: AppSettings;
   video: VideoAsset | null;
+  crop: CropRect | null;
   onChange: (width: number) => void;
 }) {
-  const output = outputDimensions(video, settings);
-  const sourceWidth = video?.width ?? 0;
+  const output = outputDimensions(video, settings, crop);
+  const cropped = isCropActive(crop);
+  const sourceWidth = video ? croppedSourceSize(video, crop).width : 0;
 
   return (
     <div className="field width-field">
@@ -108,7 +115,9 @@ function WidthControl({
             disabled={sourceWidth > 0 && preset > sourceWidth}
             title={
               sourceWidth > 0 && preset > sourceWidth
-                ? `This clip is only ${sourceWidth}px wide`
+                ? cropped
+                  ? `The cropped area is only ${sourceWidth}px wide`
+                  : `This clip is only ${sourceWidth}px wide`
                 : undefined
             }
           >
@@ -119,7 +128,7 @@ function WidthControl({
 
       <span className="field-help">
         {output
-          ? `Outputs ${formatDimensions(output.width, output.height)} at the source aspect ratio.`
+          ? `Outputs ${formatDimensions(output.width, output.height)} at the ${cropped ? "cropped" : "source"} aspect ratio.`
           : "Height follows the source aspect ratio."}
       </span>
     </div>
@@ -136,6 +145,7 @@ export function Inspector({
   settings,
   video,
   trim,
+  crop,
   tools,
   job,
   checkingTools,
@@ -147,7 +157,7 @@ export function Inspector({
   onCancelExport,
 }: InspectorProps) {
   const update = onSettingsChange;
-  const output = outputDimensions(video, settings);
+  const output = outputDimensions(video, settings, crop);
   const trimLength = video
     ? Math.max(0, (trim?.end ?? video.duration) - (trim?.start ?? 0))
     : 0;
@@ -170,9 +180,9 @@ export function Inspector({
     <aside className="inspector">
       <div className="inspector-scroll">
         <div className="inspector-intro">
-          <span className="inspector-kicker">Export recipe</span>
-          <h2>Shape your GIF</h2>
-          <p>Your choices are remembered for next time.</p>
+          <span className="inspector-kicker">Export</span>
+          <h2>Settings</h2>
+          <p>Saved automatically.</p>
         </div>
 
         {toolsMissing && (
@@ -203,7 +213,7 @@ export function Inspector({
         )}
 
         <section className="inspector-section">
-          <SectionHeading eyebrow="Motion" title="How it plays" />
+          <SectionHeading eyebrow="Motion" title="Playback" />
           <Segmented<PlaybackMode>
             label="Playback direction"
             value={settings.playback}
@@ -234,11 +244,12 @@ export function Inspector({
         </section>
 
         <section className="inspector-section">
-          <SectionHeading eyebrow="Size & color" title="Tune the output" />
+          <SectionHeading eyebrow="Size & color" title="Output" />
 
           <WidthControl
             settings={settings}
             video={video}
+            crop={crop}
             onChange={(width) => update({ width })}
           />
 
@@ -494,7 +505,7 @@ export function Inspector({
             disabled={!canExport}
             title={exportLabel ?? "Export a GIF (⌘⏎)"}
           >
-            <Sparkles size={16} />
+            <Download size={16} />
             <span>Export GIF</span>
             <kbd>⌘⏎</kbd>
           </button>

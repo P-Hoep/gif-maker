@@ -1,7 +1,7 @@
 [package]
 name = "gifsmith"
 version = "1.0.0"
-description = "Turn videos into beautiful, share-ready GIFs."
+description = "Convert video clips to optimized GIFs."
 authors = ["Patrick Hoepner"]
 license = "MIT"
 repository = ""

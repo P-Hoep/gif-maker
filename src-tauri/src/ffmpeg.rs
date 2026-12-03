@@ -1,6 +1,6 @@
 use crate::media::{self, MediaTools};
 use crate::models::{
-    AppSettings, DitherMode, ExportProgress, ExportRequest, ExportResult, PlaybackMode,
+    AppSettings, DitherMode, ExportProgress, ExportRequest, ExportResult, PixelCrop, PlaybackMode,
 };
 use crate::overlay;
 use std::collections::VecDeque;
@@ -114,7 +114,13 @@ pub fn run_conversion(
             1.0
         };
 
-    let (out_width, out_height) = output_dimensions(&source, &settings);
+    let crop = request
+        .crop
+        .and_then(|crop| crop.to_pixels(source.width.max(2), source.height.max(2)));
+    let (crop_width, crop_height) = crop
+        .map(|crop| (crop.width, crop.height))
+        .unwrap_or((source.width, source.height));
+    let (out_width, out_height) = output_dimensions(crop_width, crop_height, &settings);
     let output_path = unique_output_path(
         &input,
         request.origin_path.as_deref().map(Path::new),
@@ -156,7 +162,7 @@ pub fn run_conversion(
     let result = (|| -> Result<(), String> {
         // Pass 1: sample every frame and build one palette for the whole clip.
         let (mut palette_graph, palette_base) =
-            build_base_graph(&settings, out_width, out_height, overlay_path.as_deref());
+            build_base_graph(&settings, crop, out_width, out_height, overlay_path.as_deref());
         palette_graph.push_str(&format!(
             "[{palette_base}]palettegen=max_colors={}:stats_mode=full:reserve_transparent=0[palette];",
             settings.colors
@@ -194,7 +200,7 @@ pub fn run_conversion(
 
         // Pass 2: map the clip onto the palette and encode the GIF.
         let (mut gif_graph, gif_base) =
-            build_base_graph(&settings, out_width, out_height, overlay_path.as_deref());
+            build_base_graph(&settings, crop, out_width, out_height, overlay_path.as_deref());
         let palette_input_index = if overlay_path.is_some() { 2 } else { 1 };
         let mut paletteuse = format!("paletteuse=dither={}", dither_filter(settings.dither));
         if settings.optimize {
@@ -317,12 +323,21 @@ fn dither_filter(dither: DitherMode) -> &'static str {
 
 fn build_base_graph(
     settings: &AppSettings,
+    crop: Option<PixelCrop>,
     width: u32,
     height: u32,
     overlay: Option<&Path>,
 ) -> (String, &'static str) {
+    let crop_filter = crop
+        .map(|crop| {
+            format!(
+                "crop={}:{}:{}:{}:exact=1,",
+                crop.width, crop.height, crop.x, crop.y
+            )
+        })
+        .unwrap_or_default();
     let mut graph = format!(
-        "[0:v]fps={},scale={width}:{height}:flags=lanczos,setsar=1[v0];",
+        "[0:v]fps={},{crop_filter}scale={width}:{height}:flags=lanczos,setsar=1[v0];",
         settings.fps
     );
     let mut label = "v0";
@@ -514,9 +529,9 @@ fn safe_stem(path: &Path) -> String {
     }
 }
 
-fn output_dimensions(source: &crate::models::VideoMeta, settings: &AppSettings) -> (u32, u32) {
-    let source_width = source.width.max(2);
-    let source_height = source.height.max(2);
+fn output_dimensions(source_width: u32, source_height: u32, settings: &AppSettings) -> (u32, u32) {
+    let source_width = source_width.max(2);
+    let source_height = source_height.max(2);
     let desired = if settings.width == 0 {
         source_width
     } else {
@@ -591,6 +606,7 @@ mod tests {
             input_path: source.to_string_lossy().to_string(),
             trim_start: 0.1,
             trim_end: Some(1.0),
+            crop: None,
             origin_path: None,
             settings: test_settings(output_dir),
         };
@@ -605,5 +621,73 @@ mod tests {
         assert_eq!(result.height, 180);
         assert!((result.duration - 1.8).abs() < 0.001);
         assert!(events.iter().any(|event| event.stage == "done"));
+    }
+
+    #[test]
+    fn crop_resolves_to_pixels() {
+        let full = crate::models::CropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+        assert_eq!(full.to_pixels(480, 270), None);
+
+        let half = crate::models::CropRect { x: 0.5, y: 0.25, width: 0.5, height: 0.5 };
+        assert_eq!(
+            half.to_pixels(480, 270),
+            Some(PixelCrop { x: 240, y: 68, width: 240, height: 135 })
+        );
+
+        // Out-of-range values are clamped back inside the frame.
+        let wild = crate::models::CropRect { x: 0.9, y: 0.9, width: 0.5, height: 0.5 };
+        let pixels = wild.to_pixels(100, 100).expect("crop");
+        assert!(pixels.x + pixels.width <= 100 && pixels.y + pixels.height <= 100);
+    }
+
+    #[test]
+    fn generates_a_cropped_gif() {
+        let tools = match media::detect_tools() {
+            Ok(tools) => tools,
+            Err(_) => return,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.mp4");
+        let status = Command::new(&tools.ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=480x270:rate=24:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&source)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("create source");
+        assert!(status.success());
+
+        let mut settings = test_settings(dir.path().join("out"));
+        settings.playback = PlaybackMode::Forward;
+        settings.width = 0;
+        let request = ExportRequest {
+            job_id: "crop".to_string(),
+            input_path: source.to_string_lossy().to_string(),
+            trim_start: 0.0,
+            trim_end: Some(0.8),
+            crop: Some(crate::models::CropRect { x: 0.25, y: 0.0, width: 0.5, height: 1.0 }),
+            origin_path: None,
+            settings,
+        };
+        let state = ExportState::default();
+        let result = run_conversion(&tools, &request, &state, &mut |_| {}).expect("conversion");
+
+        assert_eq!((result.width, result.height), (240, 270));
+        let probed = media::probe_video(Path::new(&result.output_path), &tools).expect("probe");
+        assert_eq!((probed.width, probed.height), (240, 270));
     }
 }
