@@ -604,7 +604,7 @@ fn build_inspector_shell(s: &AppState) {
   </section>
 
   <section class="inspector-section" id="gs-captions-section">
-    <div class="section-heading"><div><span class="section-eyebrow">Captions</span><h2>Speech to text</h2></div></div>
+    <div class="section-heading"><div><span class="section-eyebrow">Captions</span><h2>Captions</h2></div></div>
     <div class="field">
       <span class="field-label">Whisper model</span>
       <div class="segmented segmented--compact" role="radiogroup" aria-label="Caption model" id="gs-seg-capmodel">
@@ -1433,14 +1433,30 @@ fn sync_stage_overlays(s: &AppState) {
                     cr.height * 100.0,
                 ));
             } else {
-                let frame_h = by_id("gs-media-frame")
-                    .map(|e| e.get_bounding_client_rect().height())
-                    .unwrap_or(320.0)
-                    .max(120.0);
+                let (frame_w, frame_h) = by_id("gs-media-frame")
+                    .map(|e| {
+                        let r = e.get_bounding_client_rect();
+                        (r.width().max(160.0), r.height().max(120.0))
+                    })
+                    .unwrap_or((480.0, 320.0));
                 let cap_size = media::caption_font_size(frame_h, &s.settings);
-                let cap_pos = if media::caption_at_top(&s.settings) { "is-top" } else { "is-bottom" };
+                let at_top = media::caption_at_top(&s.settings);
+                let cap_pos = if at_top { "is-top" } else { "is-bottom" };
+                // Mirror the export: lift the caption above a bottom title/credit.
+                let lift = if at_top {
+                    0.0
+                } else {
+                    media::create_canvas(1, 1)
+                        .map(|(_, ctx)| media::bottom_text_extent(&ctx, frame_w, frame_h, &s.settings))
+                        .unwrap_or(0.0)
+                };
+                let cap_bottom = if lift > 0.0 {
+                    format!(";bottom:{:.1}px", lift + (frame_h * 0.055).clamp(6.0, 64.0) * 0.5)
+                } else {
+                    String::new()
+                };
                 host.set_inner_html(&format!(
-                    r#"{}<div class="caption-live {cap_pos} is-hidden" id="gs-caption-live" data-text="" style="font-size:{cap_size:.1}px"><span></span></div>"#,
+                    r#"{}<div class="caption-live {cap_pos} is-hidden" id="gs-caption-live" data-text="" style="font-size:{cap_size:.1}px{cap_bottom}"><span></span></div>"#,
                     build_text_overlay_html(&s.settings, frame_h)
                 ));
                 sync_caption_live(s);
@@ -1998,6 +2014,11 @@ fn import_files_list(state: Rc<RefCell<AppState>>, files: Vec<web_sys::File>) {
         let first_name = added.first().map(|c| c.file_name.clone());
         let first_is_gif = added.first().map(|c| c.extension == "GIF").unwrap_or(false);
 
+        // Select the first newly imported clip so it shows up on the stage right away.
+        let first_new = added.first().map(|c| c.id.clone());
+        if first_new.is_some() {
+            pause_playback(&state);
+        }
         {
             let mut s = state.borrow_mut();
             s.importing = false;
@@ -2008,12 +2029,14 @@ fn import_files_list(state: Rc<RefCell<AppState>>, files: Vec<web_sys::File>) {
                     start: 0.0,
                     end: dur,
                 });
-                if s.selected_id.is_none() {
-                    s.selected_id = Some(id);
-                    s.current_time = 0.0;
-                    s.preview_mode = PreviewMode::Source;
-                }
                 s.clips.push(clip);
+            }
+            if let Some(id) = first_new {
+                s.selected_id = Some(id);
+                s.current_time = 0.0;
+                s.preview_mode = PreviewMode::Source;
+                s.crop_editing = false;
+                s.crop_aspect = CropAspect::Free;
             }
         }
 

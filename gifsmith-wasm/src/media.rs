@@ -292,6 +292,9 @@ pub(crate) async fn seek_video(video: &HtmlVideoElement, target_time: f64) -> Re
 
 /// Renders the title and credit overlay directly onto the export Canvas 2D context,
 /// matching the live preview's typography, margins, shadow, and gradient scrim.
+const SANS_STACK: &str = r#"Arial, "Helvetica Neue", Helvetica, sans-serif"#;
+const SERIF_STACK: &str = r#"Georgia, "Times New Roman", serif"#;
+
 pub fn render_text_overlay(
     ctx: &CanvasRenderingContext2d,
     width: f64,
@@ -313,8 +316,8 @@ pub fn render_text_overlay(
     let credit_size = (height * 0.039 * scale).clamp(7.5, 64.0);
 
     let font_family = match settings.typeface {
-        Typeface::Serif => r#"Georgia, "Times New Roman", serif"#,
-        Typeface::Sans => r#"Arial, "Helvetica Neue", Helvetica, sans-serif"#,
+        Typeface::Serif => SERIF_STACK,
+        Typeface::Sans => SANS_STACK,
     };
 
     let title_on_top = settings.title_position == TitlePosition::Top;
@@ -406,6 +409,29 @@ pub fn render_text_overlay(
     ctx.restore();
 }
 
+/// Height (px) of the title/credit block drawn at the bottom edge, including its margin,
+/// measured the same way `render_text_overlay` lays it out. 0 when nothing sits at the bottom.
+pub fn bottom_text_extent(ctx: &CanvasRenderingContext2d, width: f64, height: f64, settings: &AppSettings) -> f64 {
+    let scale = settings.text_scale as f64 / 100.0;
+    let (text, weight, size) = match settings.title_position {
+        TitlePosition::Bottom => (settings.title_text.trim(), "700", (height * 0.083 * scale).clamp(9.0, 150.0)),
+        TitlePosition::Top => (settings.credit_text.trim(), "400", (height * 0.039 * scale).clamp(7.5, 64.0)),
+    };
+    if text.is_empty() {
+        return 0.0;
+    }
+    let family = match settings.typeface {
+        Typeface::Sans => SANS_STACK,
+        Typeface::Serif => SERIF_STACK,
+    };
+    let margin_x = (width * 0.065).clamp(10.0, 96.0);
+    let margin_y = (height * 0.06).clamp(8.0, 72.0);
+    ctx.save();
+    let (lines, size) = fit_canvas_lines(ctx, weight, family, text, size, (width - margin_x * 2.0).max(40.0), 3);
+    ctx.restore();
+    margin_y + lines.len() as f64 * size * 1.22
+}
+
 /// Where captions sit: bottom, unless a title/credit already occupies the bottom edge.
 pub fn caption_at_top(settings: &AppSettings) -> bool {
     let title = !settings.title_text.trim().is_empty();
@@ -450,7 +476,10 @@ pub fn render_caption(ctx: &CanvasRenderingContext2d, width: f64, height: f64, t
     let top = if caption_at_top(settings) {
         margin
     } else {
-        height - margin - block_h
+        // Sit above any bottom title/credit rather than on top of it.
+        let lift = bottom_text_extent(ctx, width, height, settings);
+        let bottom = if lift > 0.0 { lift + margin * 0.5 } else { margin };
+        (height - bottom - block_h).max(margin)
     };
     let widest = lines.iter().map(|l| measure_canvas_text(ctx, l)).fold(0.0, f64::max);
     let box_w = (widest + pad_x * 2.0).min(width - 4.0);

@@ -81,6 +81,7 @@ Set `PAGES_PROJECT` to deploy to a different Pages project. `dist/` and `target/
 index.html        Page shell; loads pkg/gifsmith_wasm.js
 styles.css        All styling
 favicon.svg       Brand mark (shared with the desktop app's icon master)
+design/           FigCraft source for the logo and UI facelift
 _headers          Cloudflare Pages response headers
 worker.js         Export worker (quantize / encode jobs)
 caption-worker.js Whisper worker (transformers.js)
