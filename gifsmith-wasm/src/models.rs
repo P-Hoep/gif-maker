@@ -213,6 +213,79 @@ pub struct AppSettings {
     pub text_style: TextStyle,
     pub typeface: Typeface,
     pub text_scale: u32,
+    /// Burn generated captions into exported GIFs.
+    pub burn_captions: bool,
+    pub caption_model: CaptionModel,
+    /// Whisper language code ("en", "de", …). transformers.js doesn't auto-detect.
+    pub caption_language: String,
+}
+
+/// Languages offered for captions (Whisper codes and display names).
+pub const CAPTION_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("it", "Italian"),
+    ("pt", "Portuguese"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("tr", "Turkish"),
+    ("ru", "Russian"),
+    ("uk", "Ukrainian"),
+    ("ar", "Arabic"),
+    ("hi", "Hindi"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Chinese"),
+];
+
+/// Whisper checkpoint used for auto-captions (ONNX, run in the browser).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptionModel {
+    #[default]
+    Tiny,
+    Base,
+}
+
+impl CaptionModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tiny => "tiny",
+            Self::Base => "base",
+        }
+    }
+    pub fn from_str(v: &str) -> Self {
+        if v == "base" {
+            Self::Base
+        } else {
+            Self::Tiny
+        }
+    }
+    pub fn repo(self) -> &'static str {
+        match self {
+            Self::Tiny => "onnx-community/whisper-tiny",
+            Self::Base => "onnx-community/whisper-base",
+        }
+    }
+}
+
+/// One timed caption, in clip time (seconds).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CaptionSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// The caption visible at time `t` (later segments win where they overlap).
+pub fn caption_at(segments: &[CaptionSegment], t: f64) -> Option<(usize, &CaptionSegment)> {
+    segments
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, s)| t >= s.start && t < s.end && !s.text.trim().is_empty())
 }
 
 impl Default for AppSettings {
@@ -231,6 +304,9 @@ impl Default for AppSettings {
             text_style: TextStyle::Shadow,
             typeface: Typeface::Sans,
             text_scale: 100,
+            burn_captions: true,
+            caption_model: CaptionModel::Tiny,
+            caption_language: "en".to_string(),
         }
     }
 }
@@ -244,6 +320,9 @@ impl AppSettings {
         s.text_scale = s.text_scale.clamp(50, 160);
         s.title_text = limit_chars(&s.title_text, 160);
         s.credit_text = limit_chars(&s.credit_text, 160);
+        if !CAPTION_LANGUAGES.iter().any(|(c, _)| *c == s.caption_language) {
+            s.caption_language = "en".to_string();
+        }
         s
     }
 }
@@ -664,6 +743,27 @@ pub fn safe_stem(file_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn caption_lookup_respects_bounds_and_blank_text() {
+        let segs = vec![
+            CaptionSegment { start: 0.0, end: 1.0, text: "one".into() },
+            CaptionSegment { start: 1.0, end: 2.0, text: "  ".into() },
+            CaptionSegment { start: 1.5, end: 3.0, text: "three".into() },
+        ];
+        assert_eq!(caption_at(&segs, 0.5).map(|c| c.0), Some(0));
+        assert_eq!(caption_at(&segs, 1.0), None); // blank segment is skipped
+        assert_eq!(caption_at(&segs, 1.6).map(|c| c.0), Some(2));
+        assert_eq!(caption_at(&segs, 3.0), None); // end is exclusive
+    }
+
+    #[test]
+    fn old_settings_json_gets_caption_defaults() {
+        let s: AppSettings = serde_json::from_str(r#"{"width":480}"#).unwrap();
+        assert!(s.burn_captions);
+        assert_eq!(s.caption_model, CaptionModel::Tiny);
+    }
+
     use super::*;
 
     #[test]

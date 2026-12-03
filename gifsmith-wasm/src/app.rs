@@ -1,8 +1,10 @@
 use crate::icons;
 use crate::media::{self, CANCELLED_ERROR};
 use crate::models::{
-    centered_crop, cropped_source_size, drag_crop, format_bytes, format_dimensions,
-    format_duration, output_dimensions, output_duration, ActiveJob, AppSettings, ClipAsset,
+    caption_at, centered_crop, cropped_source_size, drag_crop, format_bytes, format_dimensions,
+    format_duration, output_dimensions, output_duration, ActiveJob, AppSettings, CaptionModel,
+    CAPTION_LANGUAGES,
+    CaptionSegment, ClipAsset,
     CropAspect, CropRect, DitherMode, ExportResult, MediaSource, PixelRect, PlaybackMode,
     PreviewMode, SaveState, TextStyle, TitlePosition, ToastItem, ToastKind, TrimRange, Typeface,
     MIN_CROP_PX, MIN_TRIM_GAP,
@@ -66,6 +68,21 @@ struct AppState {
     crop_aspect: CropAspect,
     active_drag: Option<ActiveDrag>,
     mounted_stage_key: String,
+
+    // Auto-captions (per clip, clip-time seconds)
+    captions: HashMap<String, Vec<CaptionSegment>>,
+    captions_rev: u64,
+    captioning: Option<CaptionJob>,
+}
+
+struct CaptionJob {
+    clip_id: String,
+    message: String,
+    fraction: Option<f64>,
+}
+
+thread_local! {
+    static CAPTIONS_PANEL_KEY: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 impl AppState {
@@ -92,6 +109,9 @@ impl AppState {
             crop_aspect: CropAspect::Free,
             active_drag: None,
             mounted_stage_key: String::new(),
+            captions: HashMap::new(),
+            captions_rev: 0,
+            captioning: None,
         }
     }
 
@@ -122,6 +142,14 @@ impl AppState {
     fn selected_crop(&self) -> Option<CropRect> {
         let id = self.selected_id.as_deref()?;
         self.crops.get(id).copied()
+    }
+
+    fn selected_captions(&self) -> &[CaptionSegment] {
+        self.selected_id
+            .as_deref()
+            .and_then(|id| self.captions.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     fn selected_result(&self) -> Option<&ExportResult> {
@@ -178,10 +206,12 @@ pub fn mount() -> Result<(), String> {
       <span>MP4, MOV, WebM, GIF, and other browser-supported clips</span>
     </div>
   </div>
-  <input id="gs-input-video" type="file" multiple accept="video/*,.mp4,.m4v,.mov,.webm,.ogv,.mkv,.avi" hidden />
-  <input id="gs-input-gif" type="file" multiple accept="image/gif,.gif" hidden />
-  <input id="gs-input-folder" type="file" multiple webkitdirectory hidden />
-</div>"#,
+</div>
+<!-- Outside #gs-shell so their programmatic click() doesn't bubble back into the
+     shell's click handler while it is still running (wasm-bindgen rejects re-entry). -->
+<input id="gs-input-video" type="file" multiple accept="video/*,.mp4,.m4v,.mov,.webm,.ogv,.mkv,.avi" hidden />
+<input id="gs-input-gif" type="file" multiple accept="image/gif,.gif" hidden />
+<input id="gs-input-folder" type="file" multiple webkitdirectory hidden />"#,
         icons::download(28)
     ));
 
@@ -573,6 +603,23 @@ fn build_inspector_shell(s: &AppState) {
     <p class="type-footnote">Text is baked into the GIF at export.</p>
   </section>
 
+  <section class="inspector-section" id="gs-captions-section">
+    <div class="section-heading"><div><span class="section-eyebrow">Captions</span><h2>Speech to text</h2></div></div>
+    <div class="field">
+      <span class="field-label">Whisper model</span>
+      <div class="segmented segmented--compact" role="radiogroup" aria-label="Caption model" id="gs-seg-capmodel">
+        <button type="button" role="radio" class="segment" data-action="set-caption-model" data-value="tiny"><span>Tiny · faster</span></button>
+        <button type="button" role="radio" class="segment" data-action="set-caption-model" data-value="base"><span>Base · more accurate</span></button>
+      </div>
+    </div>
+    <div class="field">
+      <label class="field-label" for="gs-in-caplang">Spoken language</label>
+      <select id="gs-in-caplang" class="text-input select-input">{lang_options}</select>
+    </div>
+    <div id="gs-captions-body"></div>
+    <p class="type-footnote">Whisper runs on this device and your audio is never uploaded. The model downloads once from Hugging Face and is cached.</p>
+  </section>
+
   <div class="inspector-end" aria-hidden="true"></div>
 </div>
 
@@ -585,6 +632,13 @@ fn build_inspector_shell(s: &AppState) {
         title = escape_html(&s.settings.title_text),
         credit = escape_html(&s.settings.credit_text),
         text_scale = s.settings.text_scale,
+        lang_options = CAPTION_LANGUAGES
+            .iter()
+            .map(|(code, name)| format!(
+                r#"<option value="{code}"{}>{name}</option>"#,
+                if *code == s.settings.caption_language { " selected" } else { "" }
+            ))
+            .collect::<String>(),
     ));
 }
 
@@ -624,7 +678,210 @@ fn set_text(id: &str, text: &str) {
     }
 }
 
+fn format_caption_time(t: f64) -> String {
+    let t = t.max(0.0);
+    format!("{}:{:04.1}", (t / 60.0).floor() as u32, t % 60.0)
+}
+
+/// Rebuilds the captions panel when its inputs change (not on every keystroke).
+fn render_captions_panel(s: &AppState) {
+    let Some(body) = by_id("gs-captions-body") else {
+        return;
+    };
+    let clip = s.selected_clip();
+    let segs = s.selected_captions();
+    let job_here = s
+        .captioning
+        .as_ref()
+        .filter(|j| Some(j.clip_id.as_str()) == s.selected_id.as_deref());
+    let key = format!(
+        "{:?}|{}|{}|{:?}|{}|{}|{}",
+        clip.map(|c| &c.id),
+        s.captions_rev,
+        segs.len(),
+        job_here.map(|j| (&j.message, j.fraction.map(|f| (f * 100.0) as u32))),
+        s.captioning.is_some(),
+        s.job.is_some(),
+        s.settings.burn_captions
+    );
+    let changed = CAPTIONS_PANEL_KEY.with(|k| {
+        let mut k = k.borrow_mut();
+        if *k == key {
+            false
+        } else {
+            *k = key;
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+
+    let Some(clip) = clip else {
+        body.set_inner_html(r#"<p class="field-help">Import a video to caption its speech.</p>"#);
+        return;
+    };
+    if !matches!(clip.source, MediaSource::Video { .. }) {
+        body.set_inner_html(r#"<p class="field-help">GIFs have no audio. Captions work with video clips.</p>"#);
+        return;
+    }
+
+    if let Some(job) = job_here {
+        let bar = match job.fraction {
+            Some(f) => format!(r#"<div class="job-progress"><span style="width:{:.1}%"></span></div>"#, f * 100.0),
+            None => r#"<div class="job-progress is-indeterminate"><span></span></div>"#.to_string(),
+        };
+        body.set_inner_html(&format!(
+            r#"<div class="caption-status"><span class="job-spinner">{}</span><span>{}</span></div>{bar}"#,
+            icons::loader_spin(14),
+            escape_html(&job.message)
+        ));
+        return;
+    }
+
+    let busy = s.captioning.is_some() || s.job.is_some();
+    let disabled = if busy { " disabled" } else { "" };
+    let label = if segs.is_empty() { "Generate captions" } else { "Regenerate" };
+    let mut html = format!(
+        r#"<div class="caption-actions"><button type="button" class="button button-quiet button-small" data-action="generate-captions"{disabled}>{} {label}</button>"#,
+        icons::captions(14)
+    );
+    if !segs.is_empty() {
+        html.push_str(&format!(
+            r#"<button type="button" class="text-button" data-action="clear-captions"{disabled}>{} Clear</button>"#,
+            icons::x_mark(12)
+        ));
+    }
+    html.push_str("</div>");
+    if segs.is_empty() {
+        html.push_str(r#"<p class="field-help">Transcribes the trimmed selection. You can edit the text afterwards.</p>"#);
+    } else {
+        let on = s.settings.burn_captions;
+        html.push_str(&format!(
+            r#"<div class="switch-row"><div class="switch-copy"><span class="field-label">Burn into GIF</span><span class="field-help">Shown at the bottom, or the top when a credit sits below.</span></div><button type="button" role="switch" class="switch{}" aria-checked="{}" data-action="toggle-burn-captions" aria-label="Burn captions into the GIF"><span class="switch-knob"></span></button></div>"#,
+            if on { " is-on" } else { "" },
+            on
+        ));
+        html.push_str(r#"<div class="caption-list">"#);
+        for (i, seg) in segs.iter().enumerate() {
+            html.push_str(&format!(
+                r#"<div class="caption-row"><button type="button" class="caption-time" data-action="seek-caption" data-value="{:.3}" title="Jump to this caption">{}</button><input id="gs-cap-{i}" type="text" class="text-input caption-input" maxlength="200" value="{}" aria-label="Caption {}" /></div>"#,
+                seg.start,
+                format_caption_time(seg.start),
+                escape_html(&seg.text),
+                i + 1
+            ));
+        }
+        html.push_str("</div>");
+    }
+    body.set_inner_html(&html);
+}
+
+/// Shows the caption under the playhead on the stage, mirroring the export.
+fn sync_caption_live(s: &AppState) {
+    let Some(el) = by_id("gs-caption-live") else {
+        return;
+    };
+    let text = if s.settings.burn_captions && s.preview_mode != PreviewMode::Result {
+        caption_at(s.selected_captions(), s.current_time).map(|(_, c)| c.text.trim().to_string())
+    } else {
+        None
+    };
+    let current = el.get_attribute("data-text").unwrap_or_default();
+    let next = text.clone().unwrap_or_default();
+    if current != next {
+        let _ = el.set_attribute("data-text", &next);
+        if let Some(span) = el.first_element_child() {
+            span.set_text_content(Some(&next));
+        }
+        let _ = el.class_list().toggle_with_force("is-hidden", text.is_none());
+    }
+}
+
+fn start_captioning(state: Rc<RefCell<AppState>>) {
+    let (clip_id, url, start, end, model, language) = {
+        let mut s = state.borrow_mut();
+        if s.captioning.is_some() || s.job.is_some() {
+            return;
+        }
+        let Some(clip) = s.selected_clip().cloned() else {
+            return;
+        };
+        let MediaSource::Video { object_url } = &clip.source else {
+            return;
+        };
+        let trim = s.selected_trim().unwrap_or(TrimRange { start: 0.0, end: clip.duration });
+        s.captioning = Some(CaptionJob {
+            clip_id: clip.id.clone(),
+            message: "Reading audio…".to_string(),
+            fraction: None,
+        });
+        (
+            clip.id.clone(),
+            object_url.clone(),
+            trim.start,
+            trim.end,
+            s.settings.caption_model,
+            s.settings.caption_language.clone(),
+        )
+    };
+    render_all(&state);
+
+    spawn_local(async move {
+        let st = state.clone();
+        let progress = Closure::<dyn FnMut(String, f64, String)>::new(move |stage: String, frac: f64, detail: String| {
+            let message = match stage.as_str() {
+                "audio" => "Reading audio…".to_string(),
+                "download" if !detail.is_empty() => format!("Downloading the Whisper model ({detail})…"),
+                "download" => "Downloading the Whisper model…".to_string(),
+                "transcribe" if detail == "webgpu" => "Transcribing on the GPU…".to_string(),
+                "transcribe" => "Transcribing…".to_string(),
+                _ => "Working…".to_string(),
+            };
+            {
+                let mut s = st.borrow_mut();
+                if let Some(job) = s.captioning.as_mut() {
+                    job.message = message;
+                    job.fraction = (frac >= 0.0).then_some(frac.min(1.0));
+                }
+            }
+            render_captions_panel(&st.borrow());
+        });
+        let res = crate::engine::transcribe(&url, start, end, model, &language, &progress).await;
+        drop(progress);
+        state.borrow_mut().captioning = None;
+        match res {
+            Ok(segs) if segs.is_empty() => {
+                push_toast(&state, ToastKind::Info, "No speech found", Some("Whisper didn’t hear any words in this selection.".to_string()));
+            }
+            Ok(segs) => {
+                let n = segs.len();
+                {
+                    let mut s = state.borrow_mut();
+                    s.captions.insert(clip_id, segs);
+                    s.captions_rev += 1;
+                    if s.preview_mode == PreviewMode::Result {
+                        s.preview_mode = PreviewMode::Source;
+                    }
+                }
+                push_toast(
+                    &state,
+                    ToastKind::Success,
+                    "Captions ready",
+                    Some(format!("{n} caption{}. Edit them in the inspector.", if n == 1 { "" } else { "s" })),
+                );
+            }
+            Err(err) => {
+                push_toast(&state, ToastKind::Error, "Couldn’t create captions", Some(err));
+            }
+        }
+        render_all(&state);
+    });
+}
+
 fn sync_inspector(s: &AppState) {
+    sync_segmented("gs-seg-capmodel", s.settings.caption_model.as_str());
+    render_captions_panel(s);
     let clip = s.selected_clip();
     let trim = s.selected_trim();
     let crop = s.selected_crop();
@@ -1180,7 +1437,13 @@ fn sync_stage_overlays(s: &AppState) {
                     .map(|e| e.get_bounding_client_rect().height())
                     .unwrap_or(320.0)
                     .max(120.0);
-                host.set_inner_html(&build_text_overlay_html(&s.settings, frame_h));
+                let cap_size = media::caption_font_size(frame_h, &s.settings);
+                let cap_pos = if media::caption_at_top(&s.settings) { "is-top" } else { "is-bottom" };
+                host.set_inner_html(&format!(
+                    r#"{}<div class="caption-live {cap_pos} is-hidden" id="gs-caption-live" data-text="" style="font-size:{cap_size:.1}px"><span></span></div>"#,
+                    build_text_overlay_html(&s.settings, frame_h)
+                ));
+                sync_caption_live(s);
             }
         }
     }
@@ -1446,6 +1709,7 @@ fn sync_bottom_bar(
 
 /// Fast-path timeline visual update called on every animation frame during playback or dragging.
 fn update_timeline_visuals(s: &AppState) {
+    sync_caption_live(s);
     let Some(clip) = s.selected_clip() else {
         return;
     };
@@ -1827,7 +2091,7 @@ fn load_demo_clip(state: Rc<RefCell<AppState>>) {
 
 fn start_export(state: Rc<RefCell<AppState>>) {
     pause_playback(&state);
-    let (clip, trim, crop, settings, job_id, cancel_flag) = {
+    let (clip, trim, crop, settings, captions, job_id, cancel_flag) = {
         let mut s = state.borrow_mut();
         if s.job.is_some() {
             return;
@@ -1851,6 +2115,7 @@ fn start_export(state: Rc<RefCell<AppState>>) {
         }
         let crop = s.selected_crop();
         let settings = s.settings.clone();
+        let captions = s.selected_captions().to_vec();
         let job_id = s.alloc_id("job");
         let cancel_flag = Rc::new(Cell::new(false));
         s.cancel_flag = cancel_flag.clone();
@@ -1863,7 +2128,7 @@ fn start_export(state: Rc<RefCell<AppState>>) {
             message: "Preparing frames…".to_string(),
             cancelling: false,
         });
-        (clip, trim, crop, settings, job_id, cancel_flag)
+        (clip, trim, crop, settings, captions, job_id, cancel_flag)
     };
 
     render_all(&state);
@@ -1877,6 +2142,7 @@ fn start_export(state: Rc<RefCell<AppState>>) {
             trim,
             crop,
             &settings,
+            &captions,
             cancel_flag,
             move |stage, percent, message| {
                 {
@@ -2244,6 +2510,41 @@ fn attach_listeners(state: Rc<RefCell<AppState>>) {
                     persist_settings(&st);
                     sync_inspector(&st.borrow());
                 }
+                "set-caption-model" => {
+                    st.borrow_mut().settings.caption_model = CaptionModel::from_str(&value);
+                    persist_settings(&st);
+                    sync_inspector(&st.borrow());
+                }
+                "generate-captions" => start_captioning(st.clone()),
+                "clear-captions" => {
+                    {
+                        let mut s = st.borrow_mut();
+                        if let Some(id) = s.selected_id.clone() {
+                            s.captions.remove(&id);
+                            s.captions_rev += 1;
+                        }
+                    }
+                    sync_inspector(&st.borrow());
+                    sync_caption_live(&st.borrow());
+                }
+                "toggle-burn-captions" => {
+                    {
+                        let mut s = st.borrow_mut();
+                        s.settings.burn_captions = !s.settings.burn_captions;
+                        if s.preview_mode == PreviewMode::Result {
+                            s.preview_mode = PreviewMode::Source;
+                        }
+                    }
+                    persist_settings(&st);
+                    sync_inspector(&st.borrow());
+                    sync_caption_live(&st.borrow());
+                }
+                "seek-caption" => {
+                    if let Ok(t) = value.parse::<f64>() {
+                        pause_playback(&st);
+                        seek_to(&st, t + 0.01);
+                    }
+                }
                 "toggle-optimize" => {
                     {
                         let mut s = st.borrow_mut();
@@ -2378,6 +2679,32 @@ fn attach_listeners(state: Rc<RefCell<AppState>>) {
                                 switched_mode = true;
                             }
                         }
+                    }
+                }
+                "gs-in-caplang" => {
+                    if let Some(v) = js_sys::Reflect::get(&target, &"value".into()).ok().and_then(|v| v.as_string()) {
+                        st.borrow_mut().settings.caption_language = v;
+                    }
+                }
+                cap if cap.starts_with("gs-cap-") => {
+                    if let (Ok(i), Ok(inp)) = (
+                        cap["gs-cap-".len()..].parse::<usize>(),
+                        target.dyn_into::<HtmlInputElement>(),
+                    ) {
+                        let mut s = st.borrow_mut();
+                        if let Some(id) = s.selected_id.clone() {
+                            if let Some(seg) = s.captions.get_mut(&id).and_then(|v| v.get_mut(i)) {
+                                seg.text = inp.value().chars().take(200).collect();
+                            }
+                        }
+                        if s.preview_mode == PreviewMode::Result {
+                            s.preview_mode = PreviewMode::Source;
+                            switched_mode = true;
+                        }
+                    }
+                    if !switched_mode {
+                        sync_caption_live(&st.borrow());
+                        return;
                     }
                 }
                 "gs-in-title" => {

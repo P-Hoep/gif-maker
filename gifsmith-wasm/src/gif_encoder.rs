@@ -269,6 +269,41 @@ pub fn playback_sequence(frame_count: usize, playback: PlaybackMode) -> Vec<usiz
     }
 }
 
+/// Collects an evenly strided subset (~160k pixels) of all frames for palette training,
+/// one frame at a time so frames never need to be resident in Wasm memory together.
+pub struct PaletteSampler {
+    stride: usize,
+    counter: usize,
+    samples: Vec<u8>,
+}
+
+impl PaletteSampler {
+    pub fn new(total_pixels: usize) -> Self {
+        let stride = (total_pixels / 160_000).max(1);
+        Self {
+            stride,
+            counter: 0,
+            samples: Vec::with_capacity((total_pixels / stride + 16) * 4),
+        }
+    }
+
+    pub fn push_frame(&mut self, rgba: &[u8]) {
+        for chunk in rgba.chunks_exact(4) {
+            if self.counter % self.stride == 0 {
+                self.samples.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            self.counter += 1;
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        if self.samples.is_empty() {
+            self.samples.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        self.samples
+    }
+}
+
 /// Fast 5-bit-per-channel RGB lookup table (32×32×32 = 32,768 entries) for O(1) nearest-palette lookup.
 pub struct PaletteLut {
     pub palette: Vec<u8>,
@@ -280,28 +315,21 @@ pub struct PaletteLut {
 impl PaletteLut {
     /// Builds a global optimal palette across all frames using NeuQuant, then precomputes the RGB555 LUT.
     pub fn build(frames: &[Vec<u8>], max_colors: u32, reserve_transparent: bool) -> Self {
+        let total_pixels: usize = frames.iter().map(|f| f.len() / 4).sum();
+        let mut sampler = PaletteSampler::new(total_pixels);
+        for frame in frames {
+            sampler.push_frame(frame);
+        }
+        Self::from_samples(sampler.finish(), max_colors, reserve_transparent)
+    }
+
+    /// Builds the palette + LUT from pre-collected RGBA samples (see [`PaletteSampler`]).
+    pub fn from_samples(samples: Vec<u8>, max_colors: u32, reserve_transparent: bool) -> Self {
         let usable_colors = if reserve_transparent {
             max_colors.clamp(8, 255) as usize
         } else {
             max_colors.clamp(8, 256) as usize
         };
-
-        // Sample up to ~200,000 pixels evenly across all frames for fast, representative palette generation.
-        let total_pixels: usize = frames.iter().map(|f| f.len() / 4).sum();
-        let stride = (total_pixels / 160_000).max(1);
-        let mut samples = Vec::with_capacity((total_pixels / stride + 16) * 4);
-        let mut px_counter = 0usize;
-        for frame in frames {
-            for chunk in frame.chunks_exact(4) {
-                if px_counter % stride == 0 {
-                    samples.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
-                }
-                px_counter += 1;
-            }
-        }
-        if samples.is_empty() {
-            samples.extend_from_slice(&[0, 0, 0, 255]);
-        }
 
         // NeuQuant produces 256 colors; for smaller palettes we build a clean subset / quantizer.
         let nq = NeuQuant::new(10, usable_colors, &samples);
@@ -354,6 +382,26 @@ impl PaletteLut {
         }
     }
 
+    /// Rebuilds a LUT from parts produced by [`PaletteLut::lut_bytes`] (used by Web Workers).
+    pub fn from_parts(palette: Vec<u8>, color_count: usize, lut: Vec<u8>) -> Result<Self, String> {
+        if lut.len() != 32 * 32 * 32 {
+            return Err(format!("Invalid palette LUT length {}", lut.len()));
+        }
+        if palette.len() < color_count * 3 || color_count == 0 {
+            return Err("Invalid palette".to_string());
+        }
+        Ok(Self {
+            palette,
+            color_count,
+            transparent_index: None,
+            lut,
+        })
+    }
+
+    pub fn lut_bytes(&self) -> &[u8] {
+        &self.lut
+    }
+
     #[inline]
     pub fn nearest(&self, r: u8, g: u8, b: u8) -> u8 {
         let key = (((r as usize) >> 3) << 10) | (((g as usize) >> 3) << 5) | ((b as usize) >> 3);
@@ -368,6 +416,18 @@ const BAYER_4X4: [[f32; 4]; 4] = [
     [3.0 / 16.0 - 0.5, 11.0 / 16.0 - 0.5, 1.0 / 16.0 - 0.5, 9.0 / 16.0 - 0.5],
     [15.0 / 16.0 - 0.5, 7.0 / 16.0 - 0.5, 13.0 / 16.0 - 0.5, 5.0 / 16.0 - 0.5],
 ];
+
+/// Bayer offset amplitude: tighter for large palettes, wider for small ones.
+/// Shared with the WebGPU shader so both paths produce identical indices.
+pub fn bayer_spread(color_count: usize) -> f32 {
+    if color_count <= 32 {
+        44.0
+    } else if color_count <= 96 {
+        32.0
+    } else {
+        22.0
+    }
+}
 
 /// Quantizes an RGBA frame into palette indices using Sierra Lite, Bayer 4×4, or None dithering.
 pub fn quantize_frame(
@@ -388,14 +448,7 @@ pub fn quantize_frame(
             }
         }
         DitherMode::Bayer => {
-            // Scale bayer spread slightly based on palette size (tighter for 256, wider for 16)
-            let spread = if lut.color_count <= 32 {
-                44.0
-            } else if lut.color_count <= 96 {
-                32.0
-            } else {
-                22.0
-            };
+            let spread = bayer_spread(lut.color_count);
             for y in 0..height {
                 let row_bayer = &BAYER_4X4[y & 3];
                 for x in 0..width {
@@ -523,20 +576,150 @@ pub fn diff_frame_rect(
     )
 }
 
-/// Incremental GIF encoder session so the browser can encode frame-by-frame asynchronously
-/// while updating progress UI and respecting cancellation.
-pub struct GifEncodeSession {
+/// GIF frame delay in centiseconds for a given output frame rate.
+pub fn frame_delay_cs(fps: u32) -> u16 {
+    ((100.0 / fps.clamp(5, 30) as f64).round() as u16).max(2)
+}
+
+/// One LZW-compressed GIF image block plus its placement, independent of the encoder,
+/// so frames can be compressed in parallel (Web Workers) and written in order afterwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedFrame {
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+    pub transparent: Option<u8>,
+    /// Min-code-size byte followed by LZW data (gif's "pre-encoded" layout).
+    pub data: Vec<u8>,
+}
+
+const ENCODED_HEADER_LEN: usize = 10;
+
+impl EncodedFrame {
+    /// Serializes to `[left, top, width, height: u16 LE][has_transparent, idx][data...]`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ENCODED_HEADER_LEN + self.data.len());
+        for v in [self.left, self.top, self.width, self.height] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(self.transparent.is_some() as u8);
+        out.push(self.transparent.unwrap_or(0));
+        out.extend_from_slice(&self.data);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < ENCODED_HEADER_LEN + 1 {
+            return Err("Encoded frame is truncated.".to_string());
+        }
+        let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+        Ok(Self {
+            left: u16_at(0),
+            top: u16_at(2),
+            width: u16_at(4),
+            height: u16_at(6),
+            transparent: (bytes[8] != 0).then_some(bytes[9]),
+            data: bytes[ENCODED_HEADER_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Frame-diffs (when `prev` and `transparent` are given) and LZW-compresses one indexed frame.
+pub fn encode_indexed_frame(
+    cur: &[u8],
+    prev: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    transparent: Option<u8>,
+) -> EncodedFrame {
+    let (left, top, w, h, buffer, trans) = match (prev, transparent) {
+        (Some(prev), Some(t)) => {
+            let (l, tp, w, h, buf) = diff_frame_rect(prev, cur, width, height, t);
+            (l, tp, w, h, Cow::Owned(buf), Some(t))
+        }
+        _ => (0, 0, width as u16, height as u16, Cow::Borrowed(cur), None),
+    };
+    let mut frame = Frame {
+        width: w,
+        height: h,
+        buffer,
+        ..Frame::default()
+    };
+    frame.make_lzw_pre_encoded();
+    EncodedFrame {
+        left,
+        top,
+        width: w,
+        height: h,
+        transparent: trans,
+        data: frame.buffer.into_owned(),
+    }
+}
+
+/// Writes pre-compressed frames into a GIF stream in output order.
+pub struct GifAssembler {
     encoder: Encoder<Vec<u8>>,
+    delay_cs: u16,
+}
+
+impl GifAssembler {
+    pub fn new(width: u16, height: u16, palette: &[u8], fps: u32, loop_forever: bool) -> Result<Self, String> {
+        let mut encoder = Encoder::new(Vec::new(), width, height, palette)
+            .map_err(|e| format!("Couldn't initialize GIF encoder: {e}"))?;
+        let repeat = if loop_forever {
+            Repeat::Infinite
+        } else {
+            Repeat::Finite(0)
+        };
+        encoder
+            .set_repeat(repeat)
+            .map_err(|e| format!("Couldn't set GIF loop mode: {e}"))?;
+        Ok(Self {
+            encoder,
+            delay_cs: frame_delay_cs(fps),
+        })
+    }
+
+    pub fn push(&mut self, f: &EncodedFrame) -> Result<(), String> {
+        let frame = Frame {
+            delay: self.delay_cs,
+            dispose: DisposalMethod::Keep,
+            transparent: f.transparent,
+            needs_user_input: false,
+            top: f.top,
+            left: f.left,
+            width: f.width,
+            height: f.height,
+            interlaced: false,
+            palette: None,
+            buffer: Cow::Borrowed(&f.data),
+        };
+        self.encoder
+            .write_lzw_pre_encoded_frame(&frame)
+            .map_err(|e| format!("Failed writing GIF frame: {e}"))
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        self.encoder
+            .into_inner()
+            .map_err(|e| format!("Failed finalizing GIF: {e}"))
+    }
+}
+
+/// Incremental single-threaded encoder session (legacy pipeline and tests).
+pub struct GifEncodeSession {
+    assembler: GifAssembler,
     lut: PaletteLut,
     width: usize,
     height: usize,
-    delay_cs: u16,
     dither: DitherMode,
     optimize: bool,
     prev_indices: Option<Vec<u8>>,
 }
 
 impl GifEncodeSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         sample_frames: &[Vec<u8>],
         width: u16,
@@ -548,25 +731,12 @@ impl GifEncodeSession {
         loop_forever: bool,
     ) -> Result<Self, String> {
         let lut = PaletteLut::build(sample_frames, colors, optimize);
-        let mut encoder = Encoder::new(Vec::new(), width, height, &lut.palette)
-            .map_err(|e| format!("Couldn't initialize GIF encoder: {e}"))?;
-        let repeat = if loop_forever {
-            Repeat::Infinite
-        } else {
-            Repeat::Finite(0)
-        };
-        encoder
-            .set_repeat(repeat)
-            .map_err(|e| format!("Couldn't set GIF loop mode: {e}"))?;
-
-        let delay_cs = ((100.0 / fps.clamp(5, 30) as f64).round() as u16).max(2);
-
+        let assembler = GifAssembler::new(width, height, &lut.palette, fps, loop_forever)?;
         Ok(Self {
-            encoder,
+            assembler,
             lut,
             width: width as usize,
             height: height as usize,
-            delay_cs,
             dither,
             optimize,
             prev_indices: None,
@@ -575,60 +745,21 @@ impl GifEncodeSession {
 
     pub fn push_rgba_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
         let indices = quantize_frame(rgba, self.width, self.height, &self.lut, self.dither);
-
-        if self.optimize {
-            if let (Some(prev), Some(trans_idx)) =
-                (self.prev_indices.as_deref(), self.lut.transparent_index)
-            {
-                let (left, top, sub_w, sub_h, sub_buf) =
-                    diff_frame_rect(prev, &indices, self.width, self.height, trans_idx);
-                let mut frame = Frame {
-                    delay: self.delay_cs,
-                    dispose: DisposalMethod::Keep,
-                    transparent: Some(trans_idx),
-                    needs_user_input: false,
-                    top,
-                    left,
-                    width: sub_w,
-                    height: sub_h,
-                    interlaced: false,
-                    palette: None,
-                    buffer: Cow::Owned(sub_buf),
-                };
-                frame.make_lzw_pre_encoded();
-                self.encoder
-                    .write_lzw_pre_encoded_frame(&frame)
-                    .map_err(|e| format!("Failed writing GIF frame: {e}"))?;
-                self.prev_indices = Some(indices);
-                return Ok(());
-            }
-        }
-
-        let mut frame = Frame {
-            delay: self.delay_cs,
-            dispose: DisposalMethod::Keep,
-            transparent: None,
-            needs_user_input: false,
-            top: 0,
-            left: 0,
-            width: self.width as u16,
-            height: self.height as u16,
-            interlaced: false,
-            palette: None,
-            buffer: Cow::Borrowed(&indices),
-        };
-        frame.make_lzw_pre_encoded();
-        self.encoder
-            .write_lzw_pre_encoded_frame(&frame)
-            .map_err(|e| format!("Failed writing GIF frame: {e}"))?;
+        let transparent = if self.optimize { self.lut.transparent_index } else { None };
+        let encoded = encode_indexed_frame(
+            &indices,
+            self.prev_indices.as_deref(),
+            self.width,
+            self.height,
+            transparent,
+        );
+        self.assembler.push(&encoded)?;
         self.prev_indices = Some(indices);
         Ok(())
     }
 
     pub fn finish(self) -> Result<Vec<u8>, String> {
-        self.encoder
-            .into_inner()
-            .map_err(|e| format!("Failed finalizing GIF: {e}"))
+        self.assembler.finish()
     }
 }
 
@@ -764,6 +895,42 @@ mod tests {
         )
         .expect("unoptimized");
         assert!(optimized.len() <= unoptimized.len());
+    }
+
+    /// The parallel pipeline (quantize each source frame once, encode frames independently,
+    /// assemble in order) must be byte-identical to the sequential session.
+    #[test]
+    fn parallel_pipeline_matches_sequential_session() {
+        let frames = make_test_frames(40, 30, 5);
+        for dither in [DitherMode::Sierra, DitherMode::Bayer, DitherMode::None] {
+            for optimize in [true, false] {
+                let sequential = encode_gif_bytes(
+                    &frames, 40, 30, 12, 64, dither, optimize, true, PlaybackMode::Boomerang,
+                )
+                .unwrap();
+
+                let lut = PaletteLut::build(&frames, 64, optimize);
+                // Round-trip the LUT the way workers receive it.
+                let worker_lut =
+                    PaletteLut::from_parts(lut.palette.clone(), lut.color_count, lut.lut_bytes().to_vec())
+                        .unwrap();
+                let indices: Vec<Vec<u8>> = frames
+                    .iter()
+                    .map(|f| quantize_frame(f, 40, 30, &worker_lut, dither))
+                    .collect();
+                let seq = playback_sequence(frames.len(), PlaybackMode::Boomerang);
+                let transparent = if optimize { lut.transparent_index } else { None };
+                let mut asm = GifAssembler::new(40, 30, &lut.palette, 12, true).unwrap();
+                for (k, &i) in seq.iter().enumerate() {
+                    let prev = (k > 0).then(|| indices[seq[k - 1]].as_slice());
+                    let enc = encode_indexed_frame(&indices[i], prev, 40, 30, transparent);
+                    let wire = EncodedFrame::from_bytes(&enc.to_bytes()).unwrap();
+                    assert_eq!(wire, enc);
+                    asm.push(&wire).unwrap();
+                }
+                assert_eq!(asm.finish().unwrap(), sequential, "{dither:?} optimize={optimize}");
+            }
+        }
     }
 
     #[test]

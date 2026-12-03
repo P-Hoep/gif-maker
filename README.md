@@ -15,7 +15,7 @@ Gifsmith ships in two forms:
 
 ## Web version
 
-The web version is a self-contained Rust/Wasm app with no server and no JavaScript framework. GIF decoding, NeuQuant palette quantization, Sierra/Bayer dithering, and frame-diff encoding all run client-side. It supports MP4, MOV, WebM, OGV (whatever the browser can decode) and GIF input, and includes a sample clip for trying it without a file.
+The web version is a self-contained Rust/Wasm app with no server and no JavaScript framework. GIF decoding, NeuQuant palette quantization, Sierra/Bayer dithering, and frame-diff encoding all run client-side. It supports MP4, MOV, WebM, OGV (whatever the browser can decode) and GIF input, and includes a sample clip for trying it without a file. Exports use WebCodecs and a Web Worker pool (about 10× faster than frame seeking), and speech can be auto-captioned on-device with Whisper (ONNX) and burned into the GIF.
 
 ```sh
 cd gifsmith-wasm

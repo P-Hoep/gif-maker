@@ -2,7 +2,7 @@
 
 **Live:** <https://gifsmith.pages.dev>
 
-The browser version of Gifsmith, written in Rust and compiled to WebAssembly (`wasm32-unknown-unknown`). There is no server, Tauri runtime, FFmpeg, or JavaScript framework: the UI, media handling, GIF decoder, NeuQuant palette quantizer, Sierra/Bayer dithering, and frame-diff encoder all run in Wasm.
+The browser version of Gifsmith, written in Rust and compiled to WebAssembly (`wasm32-unknown-unknown`). There is no server, Tauri runtime, FFmpeg, or JavaScript framework: the UI, MP4 demuxing, GIF decoder, NeuQuant palette quantizer, Sierra/Bayer dithering, and frame-diff encoder all run in Wasm. A small JS module (`js/engine.js`) drives the browser APIs Rust can't reach directly: WebCodecs, Web Workers, WebGPU, and Web Audio.
 
 ## Features
 
@@ -14,7 +14,24 @@ The browser version of Gifsmith, written in Rust and compiled to WebAssembly (`w
 - **Motion** — Forward, Reverse, or Boomerang playback, plus Loop forever toggle.
 - **Two-pass Rust GIF encoder** — global NeuQuant palette (`8–256` colors) with RGB555 LUT acceleration, Sierra Lite (`sierra2_4a`), Bayer 4×4, or None dithering, and bounding-box frame-diff optimization.
 - **Title & credit overlays** — live preview and pixel-accurate export with Sans/Serif typography, Shadow or gradient Scrim, Top/Bottom placement, and 50%–160% text scale.
+- **Auto-captions** — transcribe the clip's speech with [Whisper](https://huggingface.co/onnx-community/whisper-tiny) (Tiny or Base, ONNX via transformers.js), edit the lines, and burn them into the GIF. Inference runs in a worker on WebGPU when available, otherwise Wasm. Audio never leaves the device; the model (~40–80 MB) downloads once from Hugging Face and is cached by the browser.
+- **Fast export engine** — WebCodecs decoding, parallel quantize/LZW in Web Workers; see below.
 - **Persisted settings** — saved automatically to `localStorage`.
+
+## Export engine
+
+| Stage | How |
+|---|---|
+| Decode | MP4/MOV is demuxed in Rust (`src/mp4.rs`: edit lists, ctts, sync samples, rotation) and decoded with WebCodecs `VideoDecoder`. Other containers fall back to seeking a `<video>` element. |
+| Palette | One global NeuQuant palette, sampled across all frames. |
+| Quantize + dither | Per frame, in a pool of Web Workers (2–8), each running the same Wasm module. |
+| Encode | Frame diff + LZW per frame in the workers, then assembled in order on the main thread. |
+
+On an M-series Mac, a 5-second 1080p H.264 clip at 640px/15fps went from ~10.7 s to ~1.0 s (extract 9.1 s → 0.6 s, quantize 776 → 100 ms, encode 1141 → 170 ms). Output is byte-identical to the sequential encoder.
+
+Debug flags (URL query): `?engine=legacy` (original pipeline), `?decode=seek`, `?workers=off`, `?gpu=on` (WGSL quantizer; bit-exact but slower than the worker pool on tested hardware, so off by default). Per-stage timings are logged to the console and stored in `window.__gifsmithLastExport`.
+
+Wasm SIMD (`+simd128`) was measured and gave no gain, so it isn't enabled.
 
 ## Build & Run
 
@@ -51,7 +68,8 @@ cargo test
 The site is hosted on Cloudflare Pages (project `gifsmith`). With `wrangler` logged in:
 
 ```sh
-./deploy.sh               # build, stage index.html/styles.css/favicon.svg/_headers/pkg into dist/, deploy
+./deploy.sh               # build, stage the site into dist/, deploy
+BRANCH=preview ./deploy.sh  # preview deployment at preview.gifsmith.pages.dev
 ./deploy.sh --skip-build  # redeploy the existing pkg/
 ```
 
@@ -64,8 +82,15 @@ index.html        Page shell; loads pkg/gifsmith_wasm.js
 styles.css        All styling
 favicon.svg       Brand mark (shared with the desktop app's icon master)
 _headers          Cloudflare Pages response headers
+worker.js         Export worker (quantize / encode jobs)
+caption-worker.js Whisper worker (transformers.js)
+js/engine.js      WebCodecs decode, worker pool, WebGPU quantizer, audio + transcription
+vendor/           transformers.js 4.3.2 (Apache-2.0), fetched and integrity-checked by fetch-vendor.sh
+                  (run by build.sh/deploy.sh); ONNX Runtime Wasm loads from jsDelivr
 src/app.rs        UI rendering, state, events
-src/media.rs      Video/GIF import, frame extraction, sample clip
+src/engine.rs     Fast export pipeline and stats
+src/mp4.rs        MP4/MOV demuxer for WebCodecs
+src/media.rs      Video/GIF import, legacy pipeline, text and caption rendering
 src/gif_encoder.rs  Palette, dithering, frame-diff GIF encoder
-src/models.rs     Settings, crop and output-size math
+src/models.rs     Settings, captions, crop and output-size math
 ```

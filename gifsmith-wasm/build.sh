@@ -24,6 +24,8 @@ echo "Generating WebAssembly bindings in pkg/..."
   --no-typescript \
   target/wasm32-unknown-unknown/release/gifsmith_wasm.wasm
 
+./fetch-vendor.sh
+
 ls -lh pkg/gifsmith_wasm_bg.wasm pkg/gifsmith_wasm.js
 
 echo "Done! Serve this directory with any static HTTP server, e.g.:"

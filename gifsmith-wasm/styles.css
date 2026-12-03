@@ -2966,3 +2966,97 @@ kbd {
   letter-spacing: 0.04em;
   text-transform: none;
 }
+
+/* --- Auto-captions --- */
+.caption-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.caption-status {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.caption-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  margin-top: 10px;
+  overflow-y: auto;
+}
+
+.caption-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+}
+
+.caption-time {
+  padding: 5px 0;
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.caption-time:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+.caption-input {
+  min-width: 0;
+}
+
+.caption-live {
+  position: absolute;
+  right: 7%;
+  left: 7%;
+  z-index: 3;
+  display: flex;
+  justify-content: center;
+  color: #fff;
+  font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
+  font-weight: 600;
+  line-height: 1.28;
+  text-align: center;
+  pointer-events: none;
+}
+
+.caption-live.is-bottom {
+  bottom: 5.5%;
+}
+
+.caption-live.is-top {
+  top: 5.5%;
+}
+
+.caption-live > span {
+  padding: 0.22em 0.45em;
+  background: rgba(0, 0, 0, 0.66);
+  border-radius: 0.28em;
+}
+
+.select-input {
+  width: 100%;
+  padding-right: 28px;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 52%, calc(100% - 10px) 52%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}

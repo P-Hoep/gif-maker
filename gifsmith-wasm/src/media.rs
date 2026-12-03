@@ -268,7 +268,7 @@ async fn probe_video_element(
     Ok((width, height, duration, thumbnail))
 }
 
-async fn seek_video(video: &HtmlVideoElement, target_time: f64) -> Result<(), String> {
+pub(crate) async fn seek_video(video: &HtmlVideoElement, target_time: f64) -> Result<(), String> {
     if (video.current_time() - target_time).abs() < 0.002 && video.ready_state() >= 2 {
         return Ok(());
     }
@@ -406,6 +406,73 @@ pub fn render_text_overlay(
     ctx.restore();
 }
 
+/// Where captions sit: bottom, unless a title/credit already occupies the bottom edge.
+pub fn caption_at_top(settings: &AppSettings) -> bool {
+    let title = !settings.title_text.trim().is_empty();
+    let credit = !settings.credit_text.trim().is_empty();
+    let bottom_used = match settings.title_position {
+        TitlePosition::Top => credit,
+        TitlePosition::Bottom => title,
+    };
+    let top_used = match settings.title_position {
+        TitlePosition::Top => title,
+        TitlePosition::Bottom => credit,
+    };
+    bottom_used && !top_used
+}
+
+/// Caption font size in px for a frame height (shared with the live preview).
+pub fn caption_font_size(height: f64, settings: &AppSettings) -> f64 {
+    (height * 0.056 * settings.text_scale as f64 / 100.0).clamp(8.0, 96.0)
+}
+
+/// Draws one caption (white text on a rounded translucent box) onto a transparent canvas.
+pub fn render_caption(ctx: &CanvasRenderingContext2d, width: f64, height: f64, text: &str, settings: &AppSettings) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let family = r#"Arial, "Helvetica Neue", Helvetica, sans-serif"#;
+    let max_w = (width * 0.86).max(40.0);
+    let (lines, size) = fit_canvas_lines(ctx, "600", family, text, caption_font_size(height, settings), max_w, 3);
+    if lines.is_empty() {
+        return;
+    }
+    ctx.save();
+    ctx.set_font(&format!("600 {size:.2}px {family}"));
+    ctx.set_text_align("center");
+    ctx.set_text_baseline("middle");
+    let lh = size * 1.28;
+    let pad_x = size * 0.45;
+    let pad_y = size * 0.22;
+    let block_h = lines.len() as f64 * lh + pad_y * 2.0;
+    let margin = (height * 0.055).clamp(6.0, 64.0);
+    let top = if caption_at_top(settings) {
+        margin
+    } else {
+        height - margin - block_h
+    };
+    let widest = lines.iter().map(|l| measure_canvas_text(ctx, l)).fold(0.0, f64::max);
+    let box_w = (widest + pad_x * 2.0).min(width - 4.0);
+    let left = (width - box_w) / 2.0;
+    let r = (size * 0.28).min(block_h / 2.0);
+    ctx.begin_path();
+    ctx.move_to(left + r, top);
+    let _ = ctx.arc_to(left + box_w, top, left + box_w, top + block_h, r);
+    let _ = ctx.arc_to(left + box_w, top + block_h, left, top + block_h, r);
+    let _ = ctx.arc_to(left, top + block_h, left, top, r);
+    let _ = ctx.arc_to(left, top, left + box_w, top, r);
+    ctx.close_path();
+    ctx.set_fill_style_str("rgba(0, 0, 0, 0.66)");
+    ctx.fill();
+    ctx.set_fill_style_str("#ffffff");
+    for (i, line) in lines.iter().enumerate() {
+        let y = top + pad_y + lh * (i as f64 + 0.5);
+        let _ = ctx.fill_text(line, width / 2.0, y);
+    }
+    ctx.restore();
+}
+
 fn measure_canvas_text(ctx: &CanvasRenderingContext2d, text: &str) -> f64 {
     ctx.measure_text(text).map(|m| m.width()).unwrap_or(0.0)
 }
@@ -486,8 +553,53 @@ fn fit_canvas_lines(
     }
 }
 
-/// Runs the full 2-pass Rust/Wasm GIF export pipeline asynchronously in the browser.
+/// Waits until a `<video>` element has its first frame (or fails to load).
+pub(crate) async fn wait_for_loaded_data(video: &HtmlVideoElement) -> Result<(), String> {
+    let v = video.clone();
+    let ready = Promise::new(&mut |resolve, reject| {
+        let on_loaded = Closure::once_into_js(move || {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        let on_err = Closure::once_into_js(move || {
+            let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("err"));
+        });
+        v.set_onloadeddata(Some(on_loaded.unchecked_ref::<Function>()));
+        v.set_onerror(Some(on_err.unchecked_ref::<Function>()));
+    });
+    video.load();
+    let res = JsFuture::from(ready).await;
+    video.set_onloadeddata(None);
+    video.set_onerror(None);
+    res.map(|_| ()).map_err(|_| "Couldn't load the source video for export.".to_string())
+}
+
+/// Exports a clip to GIF. Uses the fast pipeline (WebCodecs, Web Workers, optional WebGPU)
+/// unless `?engine=legacy` is set; see `engine.rs`. Captions are burned in by the fast
+/// pipeline only (the legacy pipeline exists for A/B comparison).
 pub async fn export_clip_to_gif<F>(
+    clip: &ClipAsset,
+    trim: TrimRange,
+    crop: Option<CropRect>,
+    settings: &AppSettings,
+    captions: &[crate::models::CaptionSegment],
+    cancelled: Rc<Cell<bool>>,
+    on_progress: F,
+) -> Result<ExportResult, String>
+where
+    F: FnMut(&str, Option<f64>, &str) + 'static,
+{
+    let opts = crate::engine::EngineOptions::from_location();
+    if opts.legacy {
+        return export_clip_legacy(clip, trim, crop, settings, cancelled, on_progress).await;
+    }
+    let progress: Rc<std::cell::RefCell<dyn FnMut(&str, Option<f64>, &str)>> =
+        Rc::new(std::cell::RefCell::new(on_progress));
+    crate::engine::export_fast(clip, trim, crop, settings, captions, cancelled, progress, opts).await
+}
+
+/// The original single-threaded pipeline (seek per frame, per-frame text rendering,
+/// sequential quantize + LZW). Kept for A/B comparison via `?engine=legacy`.
+async fn export_clip_legacy<F>(
     clip: &ClipAsset,
     trim: TrimRange,
     crop: Option<CropRect>,
@@ -498,6 +610,8 @@ pub async fn export_clip_to_gif<F>(
 where
     F: FnMut(&str, Option<f64>, &str),
 {
+    let mut stats = crate::engine::ExportStats::new();
+    stats.note("engine", "legacy");
     let settings = settings.normalized();
     let trim_start = trim.start.clamp(0.0, clip.duration);
     let trim_end = trim.end.clamp(trim_start, clip.duration);
@@ -657,6 +771,7 @@ where
         return Err(CANCELLED_ERROR.to_string());
     }
 
+    stats.mark("extract");
     on_progress("analyzing", Some(42.0), "Building an optimized color palette…");
     yield_to_browser().await;
 
@@ -675,6 +790,7 @@ where
         return Err(CANCELLED_ERROR.to_string());
     }
 
+    stats.mark("palette");
     let sequence = playback_sequence(extracted_frames.len(), settings.playback);
     let total_out_frames = sequence.len();
 
@@ -701,7 +817,11 @@ where
     yield_to_browser().await;
 
     let gif_bytes = session.finish()?;
+    stats.mark("encode");
     let file_size = gif_bytes.len() as u64;
+    stats.note("frames", format!("{}→{}", extracted_frames.len(), total_out_frames));
+    stats.note("bytes", file_size.to_string());
+    stats.publish();
     let blob_url = bytes_to_gif_blob_url(&gif_bytes)?;
     let file_name = format!("{}.gif", safe_stem(&clip.file_name));
 
