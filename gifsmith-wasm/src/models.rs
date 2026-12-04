@@ -654,6 +654,97 @@ pub fn output_dimensions(
     (width, height.min(3200))
 }
 
+/// One-click quality presets. `Custom` is reported when the settings match none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityPreset {
+    Small,
+    Balanced,
+    High,
+    Custom,
+}
+
+impl QualityPreset {
+    pub const CHOICES: [QualityPreset; 3] = [Self::Small, Self::Balanced, Self::High];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_str(v: &str) -> Self {
+        match v {
+            "small" => Self::Small,
+            "balanced" => Self::Balanced,
+            "high" => Self::High,
+            _ => Self::Custom,
+        }
+    }
+
+    /// (width, fps, colors, dither) for a preset; None for Custom.
+    pub fn values(self) -> Option<(u32, u32, u32, DitherMode)> {
+        match self {
+            Self::Small => Some((320, 10, 64, DitherMode::Bayer)),
+            Self::Balanced => Some((640, 15, 160, DitherMode::Sierra)),
+            Self::High => Some((960, 24, 256, DitherMode::Sierra)),
+            Self::Custom => None,
+        }
+    }
+
+    pub fn apply(self, settings: &mut AppSettings) {
+        if let Some((w, fps, colors, dither)) = self.values() {
+            settings.width = w;
+            settings.fps = fps;
+            settings.colors = colors;
+            settings.dither = dither;
+        }
+    }
+
+    pub fn detect(settings: &AppSettings) -> Self {
+        Self::CHOICES
+            .into_iter()
+            .find(|p| {
+                p.values().is_some_and(|(w, fps, colors, dither)| {
+                    settings.width == w && settings.fps == fps && settings.colors == colors && settings.dither == dither
+                })
+            })
+            .unwrap_or(Self::Custom)
+    }
+}
+
+/// Rough GIF size before exporting: bytes per output pixel per frame, scaled by palette size,
+/// dithering and frame-diff optimisation. Calibrated on real exports (busy footage lands near
+/// 0.45 B/px at 160 colours with Sierra); `calibration` (actual ÷ estimate from the clip's last
+/// export) corrects it per clip.
+pub fn estimate_gif_bytes(width: u32, height: u32, frames: u32, settings: &AppSettings, calibration: f64) -> u64 {
+    if width == 0 || height == 0 || frames == 0 {
+        return 0;
+    }
+    let colour = ((settings.colors.max(2) as f64).log2() / 160f64.log2()).clamp(0.3, 1.2);
+    let dither = match settings.dither {
+        DitherMode::Sierra => 1.0,
+        DitherMode::Bayer => 0.85,
+        DitherMode::None => 0.7,
+    };
+    let optimise = if settings.optimize { 1.0 } else { 1.18 };
+    let per_px = 0.36 * colour * dither * optimise * calibration.clamp(0.05, 20.0);
+    (width as f64 * height as f64 * frames as f64 * per_px + 800.0) as u64
+}
+
+/// Share-size limits worth warning about (bytes, label).
+pub const SIZE_LIMITS: [(u64, &str); 2] = [
+    (10 * 1024 * 1024, "Discord’s 10 MB upload limit"),
+    (15 * 1024 * 1024, "X’s 15 MB GIF limit"),
+];
+
+/// The largest limit an estimate exceeds, if any.
+pub fn exceeded_limit(bytes: u64) -> Option<&'static str> {
+    SIZE_LIMITS.iter().rev().find(|(limit, _)| bytes > *limit).map(|(_, l)| *l)
+}
+
 pub fn output_duration(trim: TrimRange, playback: PlaybackMode) -> f64 {
     let base = (trim.end - trim.start).max(0.0);
     if playback == PlaybackMode::Boomerang {
@@ -743,6 +834,43 @@ pub fn safe_stem(file_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn quality_presets_round_trip_and_detect_custom() {
+        let mut s = AppSettings::default();
+        assert_eq!(QualityPreset::detect(&s), QualityPreset::Balanced, "defaults are Balanced");
+        for p in QualityPreset::CHOICES {
+            p.apply(&mut s);
+            assert_eq!(QualityPreset::detect(&s), p);
+        }
+        s.colors = 200;
+        assert_eq!(QualityPreset::detect(&s), QualityPreset::Custom);
+    }
+
+    #[test]
+    fn size_estimate_scales_with_settings() {
+        let s = AppSettings::default();
+        let base = estimate_gif_bytes(640, 360, 76, &s, 1.0);
+        assert!(base > 3_000_000 && base < 9_000_000, "{base}");
+        assert_eq!(estimate_gif_bytes(640, 360, 152, &s, 1.0) / 2 / 1000, base / 1000);
+        let mut small = s.clone();
+        QualityPreset::Small.apply(&mut small);
+        assert!(estimate_gif_bytes(320, 180, 50, &small, 1.0) < base / 8);
+        assert_eq!(estimate_gif_bytes(0, 360, 76, &s, 1.0), 0);
+        // Calibration from a real export makes the estimate match it.
+        let actual = 8_400_000u64;
+        let cal = actual as f64 / base as f64;
+        let again = estimate_gif_bytes(640, 360, 76, &s, cal);
+        assert!((again as i64 - actual as i64).abs() < 2_000, "{again}");
+    }
+
+    #[test]
+    fn size_limits() {
+        assert_eq!(exceeded_limit(9 * 1024 * 1024), None);
+        assert_eq!(exceeded_limit(11 * 1024 * 1024), Some(SIZE_LIMITS[0].1));
+        assert_eq!(exceeded_limit(20 * 1024 * 1024), Some(SIZE_LIMITS[1].1));
+    }
+
 
     #[test]
     fn caption_lookup_respects_bounds_and_blank_text() {

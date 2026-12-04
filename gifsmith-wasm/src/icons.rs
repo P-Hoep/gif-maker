@@ -179,3 +179,23 @@ pub fn captions(size: u32) -> String {
         r#"<rect width="18" height="14" x="3" y="5" rx="2" ry="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>"#,
     )
 }
+
+pub fn infinity(size: u32) -> String {
+    svg(
+        size,
+        "",
+        r#"<path d="M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.33-6 4Z"/>"#,
+    )
+}
+
+pub fn chevron_down(size: u32) -> String {
+    svg(size, "", r#"<path d="m6 9 6 6 6-6"/>"#)
+}
+
+pub fn alert_triangle(size: u32) -> String {
+    svg(
+        size,
+        "",
+        r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>"#,
+    )
+}

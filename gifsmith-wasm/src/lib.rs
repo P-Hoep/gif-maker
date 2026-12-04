@@ -2,6 +2,7 @@ pub mod app;
 pub mod engine;
 pub mod gif_encoder;
 pub mod icons;
+pub mod library;
 pub mod media;
 pub mod models;
 pub mod mp4;

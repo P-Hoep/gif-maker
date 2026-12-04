@@ -29,3 +29,20 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
         .set_item(STORAGE_KEY, &json)
         .map_err(|_| "Couldn't write settings to localStorage.".to_string())
 }
+
+const SECTIONS_KEY: &str = "gifsmith_wasm_open_sections_v1";
+
+/// Which inspector sections were open last session (None = never saved).
+pub fn load_open_sections() -> Option<Vec<String>> {
+    let storage = web_sys::window()?.local_storage().ok()??;
+    let raw = storage.get_item(SECTIONS_KEY).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_open_sections(ids: &[String]) {
+    if let Some(Ok(Some(storage))) = web_sys::window().map(|w| w.local_storage()) {
+        if let Ok(json) = serde_json::to_string(ids) {
+            let _ = storage.set_item(SECTIONS_KEY, &json);
+        }
+    }
+}

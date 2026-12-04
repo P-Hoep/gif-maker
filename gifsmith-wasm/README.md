@@ -16,7 +16,8 @@ The browser version of Gifsmith, written in Rust and compiled to WebAssembly (`w
 - **Title & credit overlays** — live preview and pixel-accurate export with Sans/Serif typography, Shadow or gradient Scrim, Top/Bottom placement, and 50%–160% text scale.
 - **Auto-captions** — transcribe the clip's speech with [Whisper](https://huggingface.co/onnx-community/whisper-tiny) (Tiny or Base, ONNX via transformers.js), edit the lines, and burn them into the GIF. Inference runs in a worker on WebGPU when available, otherwise Wasm. Audio never leaves the device; the model (~40–80 MB) downloads once from Hugging Face and is cached by the browser.
 - **Fast export engine** — WebCodecs decoding, parallel quantize/LZW in Web Workers; see below.
-- **Persisted settings** — saved automatically to `localStorage`.
+- **Quality presets & live size estimate** — Small / Balanced / High set width, frame rate, colors and dithering in one click (any manual tweak shows as Custom). The export footer shows an estimated file size, calibrated against the clip's last real export, and warns above Discord's 10 MB and X's 15 MB GIF limits.
+- **Persisted settings and library** — settings and open panel sections are saved to `localStorage`. Imported clips are kept in IndexedDB (in this browser only, never uploaded), with their trim, crop and captions, so they come back on the next visit. Removing a clip deletes its stored copy.
 
 ## Export engine
 
@@ -93,5 +94,6 @@ src/engine.rs     Fast export pipeline and stats
 src/mp4.rs        MP4/MOV demuxer for WebCodecs
 src/media.rs      Video/GIF import, legacy pipeline, text and caption rendering
 src/gif_encoder.rs  Palette, dithering, frame-diff GIF encoder
-src/models.rs     Settings, captions, crop and output-size math
+src/models.rs     Settings, quality presets, size estimate, captions, crop and output-size math
+src/library.rs    Library persistence (IndexedDB clip files + localStorage edits; see js/library.js)
 ```

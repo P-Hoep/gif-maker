@@ -1,7 +1,7 @@
 use crate::icons;
 use crate::media::{self, CANCELLED_ERROR};
 use crate::models::{
-    caption_at, centered_crop, cropped_source_size, drag_crop, format_bytes, format_dimensions,
+    caption_at, estimate_gif_bytes, exceeded_limit, QualityPreset, centered_crop, cropped_source_size, drag_crop, format_bytes, format_dimensions,
     format_duration, output_dimensions, output_duration, ActiveJob, AppSettings, CaptionModel,
     CAPTION_LANGUAGES,
     CaptionSegment, ClipAsset,
@@ -73,6 +73,14 @@ struct AppState {
     captions: HashMap<String, Vec<CaptionSegment>>,
     captions_rev: u64,
     captioning: Option<CaptionJob>,
+    /// Per clip: actual GIF size ÷ the estimate for the same settings (from the last export).
+    size_calibration: HashMap<String, f64>,
+    /// Clip id -> key of its file in the persistent library (IndexedDB).
+    store_keys: HashMap<String, String>,
+    /// False until the saved library has been restored, so it isn't overwritten early.
+    library_ready: bool,
+    library_saved_json: String,
+    library_saved_at: f64,
 }
 
 struct CaptionJob {
@@ -112,6 +120,11 @@ impl AppState {
             captions: HashMap::new(),
             captions_rev: 0,
             captioning: None,
+            size_calibration: HashMap::new(),
+            store_keys: HashMap::new(),
+            library_ready: false,
+            library_saved_json: String::new(),
+            library_saved_at: 0.0,
         }
     }
 
@@ -219,13 +232,131 @@ pub fn mount() -> Result<(), String> {
 
     // Initial full render
     build_inspector_shell(&state.borrow());
+    if let Some(open) = settings::load_open_sections() {
+        for id in ["gs-sec-quality", "gs-sec-text", "gs-sec-captions", "gs-sec-advanced"] {
+            if let Some(sec) = by_id(id) {
+                if open.iter().any(|o| o == id) {
+                    let _ = sec.set_attribute("open", "");
+                } else {
+                    let _ = sec.remove_attribute("open");
+                }
+            }
+        }
+    }
     render_all(&state);
 
     // Attach all global & delegated event listeners
     attach_listeners(state.clone());
+    restore_library(state.clone());
     start_raf_loop(state);
 
     Ok(())
+}
+
+/// The library as it should be restored next session.
+fn library_snapshot(s: &AppState) -> crate::library::LibraryState {
+    use crate::library::{ClipState, LibraryState};
+    let mut lib = LibraryState::default();
+    for clip in &s.clips {
+        let Some(key) = s.store_keys.get(&clip.id) else {
+            continue;
+        };
+        lib.order.push(key.clone());
+        lib.clips.insert(
+            key.clone(),
+            ClipState::new(
+                s.trims.get(&clip.id).copied(),
+                s.crops.get(&clip.id).copied(),
+                s.captions.get(&clip.id).map(Vec::as_slice).unwrap_or(&[]),
+            ),
+        );
+    }
+    lib.selected = s.selected_id.as_ref().and_then(|id| s.store_keys.get(id)).cloned();
+    lib
+}
+
+/// Writes the library record when it changed (called from the frame loop, at most once a second).
+fn maybe_save_library(state: &Rc<RefCell<AppState>>, now_ms: f64) {
+    let json = {
+        let s = state.borrow();
+        if !s.library_ready || now_ms - s.library_saved_at < 1000.0 {
+            return;
+        }
+        library_snapshot(&s).to_json()
+    };
+    let mut s = state.borrow_mut();
+    s.library_saved_at = now_ms;
+    if json != s.library_saved_json {
+        crate::library::LibraryState::save_json(&json);
+        s.library_saved_json = json;
+    }
+}
+
+/// Re-imports the clips saved in this browser and re-applies their edits.
+fn restore_library(state: Rc<RefCell<AppState>>) {
+    spawn_local(async move {
+        let saved = crate::library::LibraryState::load();
+        let mut rows = crate::library::load().await;
+        if rows.is_empty() {
+            state.borrow_mut().library_ready = true;
+            return;
+        }
+        saved.sort(&mut rows);
+        state.borrow_mut().importing = true;
+        render_sidebar(&state.borrow());
+
+        let mut restored = 0usize;
+        let mut selected: Option<String> = None;
+        for (key, file) in rows {
+            let id = state.borrow_mut().alloc_id("clip");
+            match media::import_file(file, id.clone()).await {
+                Ok(clip) => {
+                    let cs = saved.clips.get(&key).cloned().unwrap_or_default();
+                    let mut s = state.borrow_mut();
+                    let trim = cs.trim_for(clip.duration).unwrap_or(TrimRange { start: 0.0, end: clip.duration });
+                    s.trims.insert(id.clone(), trim);
+                    if let Some(c) = cs.crop_rect() {
+                        s.crops.insert(id.clone(), c);
+                    }
+                    if !cs.captions.is_empty() {
+                        s.captions.insert(id.clone(), cs.captions.clone());
+                        s.captions_rev += 1;
+                    }
+                    if saved.selected.as_deref() == Some(key.as_str()) {
+                        selected = Some(id.clone());
+                    }
+                    s.store_keys.insert(id, key);
+                    s.clips.push(clip);
+                    restored += 1;
+                }
+                // A stored file the browser can no longer read: drop it from the library.
+                Err(_) => crate::library::delete(&key).await,
+            }
+        }
+
+        {
+            let mut s = state.borrow_mut();
+            s.importing = false;
+            if s.selected_id.is_none() {
+                s.selected_id = selected.or_else(|| s.clips.first().map(|c| c.id.clone()));
+                s.preview_mode = PreviewMode::Source;
+                s.current_time = s.selected_trim().map(|t| t.start).unwrap_or(0.0);
+            }
+            s.library_ready = true;
+        }
+        render_all(&state);
+        if restored > 0 {
+            push_toast(
+                &state,
+                ToastKind::Info,
+                if restored == 1 { "Restored your clip" } else { "Restored your clips" },
+                Some(format!(
+                    "{restored} clip{} kept in this browser from last time.",
+                    if restored == 1 { "" } else { "s" }
+                )),
+            );
+        }
+    });
 }
 
 fn render_all(state: &Rc<RefCell<AppState>>) {
@@ -429,7 +560,7 @@ fn render_sidebar(s: &AppState) {
       <button type="button" class="icon-button" data-action="import-folder"{disabled} aria-label="Import a folder" title="Import a folder (⇧⌘O)">{folder}</button>
     </div>
   </div>
-  <p class="library-subtitle">Everything stays private in your browser.</p>
+  <p class="library-subtitle">Kept in this browser between visits. Never uploaded.</p>
 </div>
 <div class="video-list">{list_html}</div>
 <div class="sidebar-footer">
@@ -456,177 +587,169 @@ fn build_inspector_shell(s: &AppState) {
         s.settings.width.to_string()
     };
 
-    let mut presets_html = format!(
-        r#"<button type="button" class="preset" data-action="set-width" data-value="0">Source</button>"#
+    let mut presets_html = String::from(
+        r#"<button type="button" class="preset" data-action="set-width" data-value="0">Source</button>"#,
     );
     for p in WIDTH_PRESETS {
         presets_html.push_str(&format!(
             r#"<button type="button" class="preset" data-action="set-width" data-value="{p}">{p}</button>"#
         ));
     }
+    let chevron = icons::chevron_down(14);
+    let text_open = if s.settings.title_text.trim().is_empty() && s.settings.credit_text.trim().is_empty() {
+        ""
+    } else {
+        " open"
+    };
 
     el.set_inner_html(&format!(
         r#"<div class="inspector-scroll">
-  <div class="inspector-intro">
-    <span class="inspector-kicker">Export</span>
-    <h2>Settings</h2>
-    <p>Saved automatically.</p>
-  </div>
-
-  <section class="inspector-section">
-    <div class="section-heading"><div><span class="section-eyebrow">Motion</span><h2>Playback</h2></div></div>
-    <div class="segmented" role="radiogroup" aria-label="Playback direction" id="gs-seg-playback">
-      <button type="button" role="radio" class="segment" data-action="set-playback" data-value="forward">{arr_r}<span>Forward</span></button>
-      <button type="button" role="radio" class="segment" data-action="set-playback" data-value="reverse">{arr_l}<span>Reverse</span></button>
-      <button type="button" role="radio" class="segment" data-action="set-playback" data-value="boomerang">{rep}<span>Boomerang</span></button>
-    </div>
-    <p class="mode-note" id="gs-playback-note"></p>
-    <div class="switch-row">
-      <div class="switch-copy">
-        <span class="field-label">Loop forever</span>
-        <span class="field-help">Restart automatically after the last frame.</span>
+  <details class="panel-section" id="gs-sec-quality" open>
+    <summary class="panel-summary"><span class="panel-title">Quality</span><span class="panel-hint" id="gs-quality-hint"></span>{chevron}</summary>
+    <div class="panel-body">
+      <div class="segmented quality-presets" role="radiogroup" aria-label="Quality preset" id="gs-seg-quality">
+        <button type="button" role="radio" class="segment" data-action="set-quality" data-value="small" title="320 px · 10 fps · 64 colors"><span>Small</span></button>
+        <button type="button" role="radio" class="segment" data-action="set-quality" data-value="balanced" title="640 px · 15 fps · 160 colors"><span>Balanced</span></button>
+        <button type="button" role="radio" class="segment" data-action="set-quality" data-value="high" title="960 px · 24 fps · 256 colors"><span>High</span></button>
+        <button type="button" role="radio" class="segment" data-action="set-quality" data-value="custom" title="Your own mix. Fine-tune it under Advanced."><span>Custom</span></button>
       </div>
-      <button type="button" role="switch" class="switch" id="gs-sw-loop" data-action="toggle-loop" aria-label="Loop forever"><span class="switch-knob"></span></button>
-    </div>
-  </section>
 
-  <section class="inspector-section">
-    <div class="section-heading"><div><span class="section-eyebrow">Size &amp; color</span><h2>Output</h2></div></div>
-
-    <div class="field width-field">
-      <div class="slider-heading">
-        <label class="field-label" for="gs-in-width">Width</label>
-        <div class="number-input">
-          <input id="gs-in-width" type="number" min="0" max="1600" step="10" inputmode="numeric" placeholder="Auto" value="{width_val}" />
-          <span>px</span>
+      <div class="field width-field">
+        <div class="slider-heading">
+          <label class="field-label" for="gs-in-width">Width</label>
+          <div class="number-input">
+            <input id="gs-in-width" type="number" min="0" max="1600" step="10" inputmode="numeric" placeholder="Auto" value="{width_val}" />
+            <span>px</span>
+          </div>
         </div>
+        <div class="preset-row" id="gs-width-presets">{presets_html}</div>
+        <span class="field-help" id="gs-width-help">Height follows the source aspect ratio.</span>
       </div>
-      <div class="preset-row" id="gs-width-presets">{presets_html}</div>
-      <span class="field-help" id="gs-width-help">Height follows the source aspect ratio.</span>
-    </div>
 
-    <div class="slider-field">
-      <div class="slider-heading">
-        <span class="field-label">Frame rate</span>
-        <span class="value-pill" id="gs-val-fps">{fps} fps</span>
-      </div>
-      <input id="gs-in-fps" type="range" class="range-input" min="5" max="30" step="1" value="{fps}" aria-label="Frame rate" />
-      <span class="field-help" id="gs-help-fps">Higher is smoother; lower is lighter.</span>
-    </div>
-
-    <div class="slider-field">
-      <div class="slider-heading">
-        <span class="field-label">Colors</span>
-        <span class="value-pill" id="gs-val-colors">{colors}</span>
-      </div>
-      <input id="gs-in-colors" type="range" class="range-input" min="8" max="256" step="8" value="{colors}" aria-label="Colors" />
-      <span class="field-help" id="gs-help-colors">A balanced palette for most clips.</span>
-    </div>
-
-    <div class="field">
-      <span class="field-label">Dither</span>
-      <div class="segmented segmented--compact" role="radiogroup" aria-label="Dithering method" id="gs-seg-dither">
-        <button type="button" role="radio" class="segment" data-action="set-dither" data-value="sierra"><span>Sierra</span></button>
-        <button type="button" role="radio" class="segment" data-action="set-dither" data-value="bayer"><span>Bayer</span></button>
-        <button type="button" role="radio" class="segment" data-action="set-dither" data-value="none"><span>None</span></button>
-      </div>
-      <span class="field-help" id="gs-help-dither"></span>
-    </div>
-
-    <div class="switch-row">
-      <div class="switch-copy">
-        <span class="field-label">Optimize frame diffs</span>
-        <span class="field-help">Write only the pixels that change between frames.</span>
-      </div>
-      <button type="button" role="switch" class="switch" id="gs-sw-optimize" data-action="toggle-optimize" aria-label="Optimize frame diffs"><span class="switch-knob"></span></button>
-    </div>
-
-    <div class="output-specs" aria-label="Output summary">
-      <div><span>Output</span><strong id="gs-spec-size">—</strong></div>
-      <div><span>Length</span><strong id="gs-spec-dur">—</strong></div>
-      <div><span>Frames</span><strong id="gs-spec-frames">—</strong></div>
-    </div>
-  </section>
-
-  <section class="inspector-section">
-    <div class="section-heading"><div><span class="section-eyebrow">Type</span><h2>Title &amp; credit</h2></div></div>
-
-    <div class="field">
-      <div class="slider-heading">
-        <label class="field-label" for="gs-in-title">Title</label>
-        <span class="char-count" id="gs-cnt-title">0/160</span>
-      </div>
-      <textarea id="gs-in-title" class="text-input text-area" rows="2" maxlength="160" placeholder="A line worth putting on it">{title}</textarea>
-    </div>
-
-    <div class="field">
-      <div class="slider-heading">
-        <label class="field-label" for="gs-in-credit">Credit</label>
-        <span class="char-count" id="gs-cnt-credit">0/160</span>
-      </div>
-      <input id="gs-in-credit" type="text" class="text-input" maxlength="160" placeholder="Film by…" value="{credit}" />
-    </div>
-
-    <div class="field">
-      <span class="field-label">Placement</span>
-      <div class="segmented segmented--compact" role="radiogroup" aria-label="Title placement" id="gs-seg-pos">
-        <button type="button" role="radio" class="segment" data-action="set-title-pos" data-value="top"><span>Title on top</span></button>
-        <button type="button" role="radio" class="segment" data-action="set-title-pos" data-value="bottom"><span>Title below</span></button>
+      <div class="slider-field">
+        <div class="slider-heading">
+          <label class="field-label" for="gs-in-fps">Frame rate</label>
+          <span class="value-pill" id="gs-val-fps">{fps} fps</span>
+        </div>
+        <input id="gs-in-fps" type="range" class="range-input" min="5" max="30" step="1" value="{fps}" aria-label="Frame rate" />
+        <span class="field-help" id="gs-help-fps">Higher is smoother; lower is lighter.</span>
       </div>
     </div>
+  </details>
 
-    <div class="two-up">
+  <details class="panel-section" id="gs-sec-text"{text_open}>
+    <summary class="panel-summary"><span class="panel-title">Text</span><span class="panel-hint" id="gs-text-hint"></span>{chevron}</summary>
+    <div class="panel-body">
       <div class="field">
-        <span class="field-label">Typeface</span>
-        <div class="segmented segmented--compact" role="radiogroup" aria-label="Typeface" id="gs-seg-typeface">
-          <button type="button" role="radio" class="segment" data-action="set-typeface" data-value="sans"><span>Sans</span></button>
-          <button type="button" role="radio" class="segment" data-action="set-typeface" data-value="serif"><span>Serif</span></button>
+        <div class="slider-heading">
+          <label class="field-label" for="gs-in-title">Title</label>
+          <span class="char-count" id="gs-cnt-title">0/160</span>
         </div>
+        <textarea id="gs-in-title" class="text-input text-area" rows="2" maxlength="160" placeholder="A line worth putting on it">{title}</textarea>
       </div>
+
       <div class="field">
-        <span class="field-label">Treatment</span>
-        <div class="segmented segmented--compact" role="radiogroup" aria-label="Text treatment" id="gs-seg-style">
-          <button type="button" role="radio" class="segment" data-action="set-text-style" data-value="shadow"><span>Shadow</span></button>
-          <button type="button" role="radio" class="segment" data-action="set-text-style" data-value="scrim"><span>Scrim</span></button>
+        <div class="slider-heading">
+          <label class="field-label" for="gs-in-credit">Credit</label>
+          <span class="char-count" id="gs-cnt-credit">0/160</span>
+        </div>
+        <input id="gs-in-credit" type="text" class="text-input" maxlength="160" placeholder="Film by…" value="{credit}" />
+      </div>
+
+      <div class="field">
+        <span class="field-label">Placement</span>
+        <div class="segmented segmented--compact" role="radiogroup" aria-label="Title placement" id="gs-seg-pos">
+          <button type="button" role="radio" class="segment" data-action="set-title-pos" data-value="top"><span>Title on top</span></button>
+          <button type="button" role="radio" class="segment" data-action="set-title-pos" data-value="bottom"><span>Title below</span></button>
         </div>
       </div>
-    </div>
 
-    <div class="slider-field">
-      <div class="slider-heading">
-        <span class="field-label">Text size</span>
-        <span class="value-pill" id="gs-val-textscale">{text_scale}%</span>
+      <div class="two-up">
+        <div class="field">
+          <span class="field-label">Typeface</span>
+          <div class="segmented segmented--compact" role="radiogroup" aria-label="Typeface" id="gs-seg-typeface">
+            <button type="button" role="radio" class="segment" data-action="set-typeface" data-value="sans"><span>Sans</span></button>
+            <button type="button" role="radio" class="segment" data-action="set-typeface" data-value="serif"><span>Serif</span></button>
+          </div>
+        </div>
+        <div class="field">
+          <span class="field-label">Backdrop</span>
+          <div class="segmented segmented--compact" role="radiogroup" aria-label="Text backdrop" id="gs-seg-style">
+            <button type="button" role="radio" class="segment" data-action="set-text-style" data-value="shadow" title="A soft drop shadow behind the letters"><span>Shadow</span></button>
+            <button type="button" role="radio" class="segment" data-action="set-text-style" data-value="scrim" title="A dark gradient fading in behind the text"><span>Gradient</span></button>
+          </div>
+        </div>
       </div>
-      <input id="gs-in-textscale" type="range" class="range-input" min="50" max="160" step="5" value="{text_scale}" aria-label="Text size" />
-      <span class="field-help" id="gs-help-textscale"></span>
-    </div>
-    <p class="type-footnote">Text is baked into the GIF at export.</p>
-  </section>
 
-  <section class="inspector-section" id="gs-captions-section">
-    <div class="section-heading"><div><span class="section-eyebrow">Captions</span><h2>Captions</h2></div></div>
-    <div class="field">
-      <span class="field-label">Whisper model</span>
-      <div class="segmented segmented--compact" role="radiogroup" aria-label="Caption model" id="gs-seg-capmodel">
-        <button type="button" role="radio" class="segment" data-action="set-caption-model" data-value="tiny"><span>Tiny · faster</span></button>
-        <button type="button" role="radio" class="segment" data-action="set-caption-model" data-value="base"><span>Base · more accurate</span></button>
+      <div class="slider-field">
+        <div class="slider-heading">
+          <label class="field-label" for="gs-in-textscale">Text size</label>
+          <span class="value-pill" id="gs-val-textscale">{text_scale}%</span>
+        </div>
+        <input id="gs-in-textscale" type="range" class="range-input" min="50" max="160" step="5" value="{text_scale}" aria-label="Text size" />
       </div>
     </div>
-    <div class="field">
-      <label class="field-label" for="gs-in-caplang">Spoken language</label>
-      <select id="gs-in-caplang" class="text-input select-input">{lang_options}</select>
+  </details>
+
+  <details class="panel-section" id="gs-sec-captions">
+    <summary class="panel-summary"><span class="panel-title">Captions</span><span class="panel-hint" id="gs-captions-hint"></span>{chevron}</summary>
+    <div class="panel-body">
+      <div id="gs-captions-body"></div>
+      <div id="gs-captions-options">
+        <div class="two-up">
+          <div class="field">
+            <span class="field-label">Model</span>
+            <div class="segmented segmented--compact" role="radiogroup" aria-label="Caption model" id="gs-seg-capmodel">
+              <button type="button" role="radio" class="segment" data-action="set-caption-model" data-value="tiny" title="Whisper Tiny: quicker download and transcription"><span>Fast</span></button>
+              <button type="button" role="radio" class="segment" data-action="set-caption-model" data-value="base" title="Whisper Base: better with accents and noise, larger download"><span>Accurate</span></button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="gs-in-caplang">Language</label>
+            <select id="gs-in-caplang" class="text-input select-input">{lang_options}</select>
+          </div>
+        </div>
+        <p class="type-footnote">Speech is transcribed on this device; audio is never uploaded. The first run downloads the Whisper model once from Hugging Face.</p>
+      </div>
     </div>
-    <div id="gs-captions-body"></div>
-    <p class="type-footnote">Whisper runs on this device and your audio is never uploaded. The model downloads once from Hugging Face and is cached.</p>
-  </section>
+  </details>
+
+  <details class="panel-section" id="gs-sec-advanced">
+    <summary class="panel-summary"><span class="panel-title">Advanced</span><span class="panel-hint" id="gs-advanced-hint"></span>{chevron}</summary>
+    <div class="panel-body">
+      <div class="slider-field">
+        <div class="slider-heading">
+          <label class="field-label" for="gs-in-colors">Colors</label>
+          <span class="value-pill" id="gs-val-colors">{colors}</span>
+        </div>
+        <input id="gs-in-colors" type="range" class="range-input" min="8" max="256" step="8" value="{colors}" aria-label="Colors" />
+        <span class="field-help" id="gs-help-colors">Fewer colors = smaller file.</span>
+      </div>
+
+      <div class="field">
+        <span class="field-label">Color blending</span>
+        <div class="segmented segmented--compact" role="radiogroup" aria-label="Color blending (dithering)" id="gs-seg-dither">
+          <button type="button" role="radio" class="segment" data-action="set-dither" data-value="sierra" title="Sierra Lite error-diffusion dithering"><span>Smooth</span></button>
+          <button type="button" role="radio" class="segment" data-action="set-dither" data-value="bayer" title="Bayer 4×4 ordered dithering"><span>Patterned</span></button>
+          <button type="button" role="radio" class="segment" data-action="set-dither" data-value="none" title="No dithering"><span>Off</span></button>
+        </div>
+        <span class="field-help" id="gs-help-dither"></span>
+      </div>
+
+      <div class="switch-row">
+        <div class="switch-copy">
+          <span class="field-label">Only store changed pixels</span>
+          <span class="field-help">Frame-diff optimisation. Much smaller files for most clips.</span>
+        </div>
+        <button type="button" role="switch" class="switch" id="gs-sw-optimize" data-action="toggle-optimize" aria-label="Only store changed pixels"><span class="switch-knob"></span></button>
+      </div>
+    </div>
+  </details>
 
   <div class="inspector-end" aria-hidden="true"></div>
 </div>
 
 <div class="export-panel" id="gs-export-panel"></div>"#,
-        arr_r = icons::arrow_right(14),
-        arr_l = icons::arrow_left(14),
-        rep = icons::repeat2(14),
         fps = s.settings.fps,
         colors = s.settings.colors,
         title = escape_html(&s.settings.title_text),
@@ -722,7 +845,7 @@ fn render_captions_panel(s: &AppState) {
         return;
     };
     if !matches!(clip.source, MediaSource::Video { .. }) {
-        body.set_inner_html(r#"<p class="field-help">GIFs have no audio. Captions work with video clips.</p>"#);
+        body.set_inner_html(r#"<p class="field-help caption-unavailable">GIFs have no audio, so there’s nothing to caption. Captions work with video clips.</p>"#);
         return;
     }
 
@@ -741,20 +864,21 @@ fn render_captions_panel(s: &AppState) {
 
     let busy = s.captioning.is_some() || s.job.is_some();
     let disabled = if busy { " disabled" } else { "" };
-    let label = if segs.is_empty() { "Generate captions" } else { "Regenerate" };
-    let mut html = format!(
-        r#"<div class="caption-actions"><button type="button" class="button button-quiet button-small" data-action="generate-captions"{disabled}>{} {label}</button>"#,
-        icons::captions(14)
-    );
-    if !segs.is_empty() {
+    let mut html = String::new();
+    if segs.is_empty() {
         html.push_str(&format!(
-            r#"<button type="button" class="text-button" data-action="clear-captions"{disabled}>{} Clear</button>"#,
+            r#"<button type="button" class="button button-primary caption-generate" data-action="generate-captions"{disabled}>{} Generate captions</button>
+<p class="field-help caption-explainer">Transcribes the speech in the trimmed selection, then lets you edit each line. The first run downloads the Whisper model, so it takes a little longer.</p>"#,
+            icons::captions(15)
+        ));
+    } else {
+        html.push_str(&format!(
+            r#"<div class="caption-actions"><button type="button" class="button button-quiet button-small" data-action="generate-captions"{disabled}>{} Regenerate</button><button type="button" class="text-button" data-action="clear-captions"{disabled}>{} Clear</button></div>"#,
+            icons::captions(14),
             icons::x_mark(12)
         ));
     }
-    html.push_str("</div>");
     if segs.is_empty() {
-        html.push_str(r#"<p class="field-help">Transcribes the trimmed selection. You can edit the text afterwards.</p>"#);
     } else {
         let on = s.settings.burn_captions;
         html.push_str(&format!(
@@ -879,6 +1003,17 @@ fn start_captioning(state: Rc<RefCell<AppState>>) {
     });
 }
 
+fn set_hint(id: &str, text: &str) {
+    set_text(id, text);
+}
+
+fn sync_switch(id: &str, on: bool) {
+    if let Some(sw) = by_id(id) {
+        let _ = sw.class_list().toggle_with_force("is-on", on);
+        let _ = sw.set_attribute("aria-checked", if on { "true" } else { "false" });
+    }
+}
+
 fn sync_inspector(s: &AppState) {
     sync_segmented("gs-seg-capmodel", s.settings.caption_model.as_str());
     render_captions_panel(s);
@@ -887,25 +1022,33 @@ fn sync_inspector(s: &AppState) {
     let crop = s.selected_crop();
     let cropped = crop.map(|c| c.is_active()).unwrap_or(false);
 
-    sync_segmented("gs-seg-playback", s.settings.playback.as_str());
-    set_text(
-        "gs-playback-note",
-        match s.settings.playback {
-            PlaybackMode::Reverse => "The selection plays backwards from the out point.",
-            PlaybackMode::Boomerang => "Forward, then back. Boomerang doubles the GIF’s length.",
-            PlaybackMode::Forward => "The selection plays in its original direction.",
-        },
-    );
+    // Quality preset
+    let preset = QualityPreset::detect(&s.settings);
+    sync_segmented("gs-seg-quality", preset.as_str());
 
-    if let Some(sw) = by_id("gs-sw-loop") {
-        let _ = sw.class_list().toggle_with_force("is-on", s.settings.loop_forever);
-        let _ = sw.set_attribute("aria-checked", if s.settings.loop_forever { "true" } else { "false" });
-    }
-
-    // Width presets & help
+    // Width: show what will actually be exported, and why when it's capped.
     let source_w = clip
         .map(|c| cropped_source_size(c.width, c.height, crop).0)
         .unwrap_or(0);
+    let out_dims = clip.map(|c| output_dimensions(c.width, c.height, &s.settings, crop));
+    let effective_w = out_dims.map(|(w, _)| w);
+    let capped = matches!(effective_w, Some(w) if s.settings.width > w);
+    if let Some(inp) = by_id("gs-in-width").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+        let focused = doc()
+            .active_element()
+            .map(|a| a.id() == "gs-in-width")
+            .unwrap_or(false);
+        if !focused {
+            let shown = match (effective_w, s.settings.width) {
+                (Some(w), _) => w.to_string(),
+                (None, 0) => String::new(),
+                (None, w) => w.to_string(),
+            };
+            if inp.value() != shown {
+                inp.set_value(&shown);
+            }
+        }
+    }
     if let Some(container) = by_id("gs-width-presets") {
         if let Ok(buttons) = container.query_selector_all("button.preset") {
             for i in 0..buttons.length() {
@@ -915,22 +1058,38 @@ fn sync_inspector(s: &AppState) {
                             .get_attribute("data-value")
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(0);
-                        let active = s.settings.width == val;
+                        let active = match effective_w {
+                            Some(w) if val == 0 => w == source_w,
+                            Some(w) => w == val && !(val == source_w && s.settings.width == 0),
+                            None => s.settings.width == val,
+                        };
+                        let too_big = val > 0 && source_w > 0 && val > source_w;
                         let _ = btn.class_list().toggle_with_force("is-active", active);
-                        btn.set_disabled(val > 0 && source_w > 0 && val > source_w);
+                        btn.set_disabled(too_big);
+                        if too_big {
+                            let _ = btn.set_attribute(
+                                "title",
+                                &format!("Larger than the source ({source_w} px). GIFs aren’t upscaled."),
+                            );
+                        } else if val == 0 && source_w > 0 {
+                            let _ = btn.set_attribute("title", &format!("Full source width ({source_w} px)"));
+                        } else {
+                            let _ = btn.remove_attribute("title");
+                        }
                     }
                 }
             }
         }
     }
-
-    let out_dims = clip.map(|c| output_dimensions(c.width, c.height, &s.settings, crop));
     set_text(
         "gs-width-help",
         &match out_dims {
-            Some((w, h)) => format!(
-                "Outputs {} at the {} aspect ratio.",
-                format_dimensions(w, h),
+            Some((w, h)) if capped => format!(
+                "Capped at {w} px, the {} width. GIFs aren’t upscaled. Height {h} px.",
+                if cropped { "cropped" } else { "source" }
+            ),
+            Some((_, h)) => format!(
+                "Height {h} px, following the {} aspect ratio.",
                 if cropped { "cropped" } else { "source" }
             ),
             None => "Height follows the source aspect ratio.".to_string(),
@@ -944,42 +1103,97 @@ fn sync_inspector(s: &AppState) {
         "gs-help-fps",
         if s.settings.fps >= 24 {
             "Silky motion, larger file."
+        } else if s.settings.fps <= 10 {
+            "Choppier motion, much smaller file."
         } else {
-            "Higher is smoother; lower is lighter."
+            "Higher is smoother; lower is smaller."
         },
     );
 
-    // Colors
+    // Advanced
     set_text("gs-val-colors", &s.settings.colors.to_string());
     sync_slider_progress("gs-in-colors", s.settings.colors as f64, 8.0, 256.0);
     set_text(
         "gs-help-colors",
         if s.settings.colors <= 64 {
-            "Compact palette for smaller files."
+            "Fewer colors = smaller file. Gradients may band."
         } else if s.settings.colors >= 200 {
-            "Rich gradients and photographic detail."
+            "More colors = richer gradients, larger file."
         } else {
-            "A balanced palette for most clips."
+            "Fewer colors = smaller file."
         },
     );
-
-    // Dither
     sync_segmented("gs-seg-dither", s.settings.dither.as_str());
     set_text(
         "gs-help-dither",
         match s.settings.dither {
-            DitherMode::Bayer => "Cross-hatched texture keeps gradients crisp and files small.",
-            DitherMode::None => "Cleanest edges, but color bands can appear in soft gradients.",
-            DitherMode::Sierra => "Soft, photographic dithering. A good default for sharing.",
+            DitherMode::Sierra => "Blends colors with fine noise. Best for video.",
+            DitherMode::Bayer => "Blends with a regular grid pattern. Smaller files.",
+            DitherMode::None => "Crisp flat colors. Gradients may show bands.",
+        },
+    );
+    sync_switch("gs-sw-optimize", s.settings.optimize);
+    let dither_label = match s.settings.dither {
+        DitherMode::Sierra => "Smooth",
+        DitherMode::Bayer => "Patterned",
+        DitherMode::None => "No blending",
+    };
+    set_hint("gs-advanced-hint", &format!("{} colors · {dither_label}", s.settings.colors));
+    set_hint(
+        "gs-quality-hint",
+        match preset {
+            QualityPreset::Small => "Small",
+            QualityPreset::Balanced => "Balanced",
+            QualityPreset::High => "High",
+            QualityPreset::Custom => "Custom",
         },
     );
 
-    if let Some(sw) = by_id("gs-sw-optimize") {
-        let _ = sw.class_list().toggle_with_force("is-on", s.settings.optimize);
-        let _ = sw.set_attribute("aria-checked", if s.settings.optimize { "true" } else { "false" });
-    }
+    // Text
+    set_text("gs-cnt-title", &format!("{}/160", s.settings.title_text.chars().count()));
+    set_text("gs-cnt-credit", &format!("{}/160", s.settings.credit_text.chars().count()));
+    sync_segmented("gs-seg-pos", s.settings.title_position.as_str());
+    sync_segmented("gs-seg-typeface", s.settings.typeface.as_str());
+    sync_segmented("gs-seg-style", s.settings.text_style.as_str());
+    set_text("gs-val-textscale", &format!("{}%", s.settings.text_scale));
+    sync_slider_progress("gs-in-textscale", s.settings.text_scale as f64, 50.0, 160.0);
+    let title = s.settings.title_text.trim();
+    let credit = s.settings.credit_text.trim();
+    set_hint(
+        "gs-text-hint",
+        &if !title.is_empty() {
+            let t: String = title.chars().take(22).collect();
+            if title.chars().count() > 22 { format!("{t}…") } else { t }
+        } else if !credit.is_empty() {
+            "Credit only".to_string()
+        } else {
+            "None".to_string()
+        },
+    );
 
-    // Output specs
+    // Captions: only meaningful for video clips.
+    let is_video = matches!(clip.map(|c| &c.source), Some(MediaSource::Video { .. }));
+    if let Some(opts) = by_id("gs-captions-options") {
+        let _ = opts.class_list().toggle_with_force("is-hidden", !is_video);
+    }
+    if let Some(sec) = by_id("gs-sec-captions") {
+        let _ = sec.class_list().toggle_with_force("is-unavailable", clip.is_some() && !is_video);
+    }
+    let n_caps = s.selected_captions().len();
+    set_hint(
+        "gs-captions-hint",
+        &if clip.is_some() && !is_video {
+            "Video only".to_string()
+        } else if s.captioning.is_some() {
+            "Working…".to_string()
+        } else if n_caps > 0 {
+            format!("{n_caps} line{}", if n_caps == 1 { "" } else { "s" })
+        } else {
+            "Off".to_string()
+        },
+    );
+
+    // Export footer: the single place output stats are shown.
     let out_dur = trim
         .map(|t| output_duration(t, s.settings.playback))
         .unwrap_or(0.0);
@@ -988,51 +1202,10 @@ fn sync_inspector(s: &AppState) {
     } else {
         0
     };
-    set_text(
-        "gs-spec-size",
-        &out_dims
-            .map(|(w, h)| format_dimensions(w, h))
-            .unwrap_or_else(|| "—".to_string()),
-    );
-    set_text(
-        "gs-spec-dur",
-        &if out_dur > 0.0 {
-            format_duration(out_dur, true)
-        } else {
-            "—".to_string()
-        },
-    );
-    set_text(
-        "gs-spec-frames",
-        &if frame_count > 0 {
-            frame_count.to_string()
-        } else {
-            "—".to_string()
-        },
-    );
-
-    // Type
-    set_text("gs-cnt-title", &format!("{}/160", s.settings.title_text.chars().count()));
-    set_text("gs-cnt-credit", &format!("{}/160", s.settings.credit_text.chars().count()));
-    sync_segmented("gs-seg-pos", s.settings.title_position.as_str());
-    sync_segmented("gs-seg-typeface", s.settings.typeface.as_str());
-    sync_segmented("gs-seg-style", s.settings.text_style.as_str());
-    set_text("gs-val-textscale", &format!("{}%", s.settings.text_scale));
-    sync_slider_progress("gs-in-textscale", s.settings.text_scale as f64, 50.0, 160.0);
-    set_text(
-        "gs-help-textscale",
-        if s.settings.text_style == TextStyle::Scrim {
-            "A soft gradient is added behind the lettering."
-        } else {
-            "A soft drop shadow keeps lettering legible."
-        },
-    );
-
-    // Export panel
-    sync_export_panel(s, out_dims, frame_count);
+    sync_export_panel(s, out_dims, frame_count, out_dur);
 }
 
-fn sync_export_panel(s: &AppState, out_dims: Option<(u32, u32)>, frame_count: u32) {
+fn sync_export_panel(s: &AppState, out_dims: Option<(u32, u32)>, frame_count: u32, out_dur: f64) {
     let Some(panel) = by_id("gs-export-panel") else {
         return;
     };
@@ -1068,33 +1241,49 @@ fn sync_export_panel(s: &AppState, out_dims: Option<(u32, u32)>, frame_count: u3
 </button>"#,
             escape_html(&job.message)
         ));
-    } else {
-        let summary_html = match (clip, out_dims) {
-            (Some(_), Some((w, h))) => format!(
-                r#"<span>{}</span><span class="summary-dot"></span><span>{} fps</span><span class="summary-dot"></span><span>{} frames</span>"#,
+        return;
+    }
+
+    let summary_html = match (clip, out_dims) {
+        (Some(c), Some((w, h))) => {
+            let cal = s.size_calibration.get(&c.id).copied().unwrap_or(1.0);
+            let bytes = estimate_gif_bytes(w, h, frame_count, &s.settings, cal);
+            let calibrated = s.size_calibration.contains_key(&c.id);
+            let warn = exceeded_limit(bytes)
+                .map(|limit| {
+                    format!(
+                        r#"<div class="size-warning" role="status">{} Over {limit}. Try the Small preset, a lower frame rate or a shorter trim.</div>"#,
+                        icons::alert_triangle(13)
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                r#"{warn}<div class="export-estimate"><div class="estimate-line"><span class="estimate-size{}" title="{}">~{}</span><span class="estimate-label">estimated size</span></div><span class="estimate-meta">{} · {} fps · {} · {} frames</span></div>"#,
+                if exceeded_limit(bytes).is_some() { " is-over" } else { "" },
+                if calibrated {
+                    "Estimated from this clip’s last export"
+                } else {
+                    "Rough estimate. It gets more accurate after the first export."
+                },
+                format_bytes(bytes),
                 format_dimensions(w, h),
                 s.settings.fps,
+                format_duration(out_dur, true),
                 frame_count
-            ),
-            _ => "<span>Bring in a clip to get started.</span>".to_string(),
-        };
-        let disabled = if can_export { "" } else { " disabled" };
-        let reason = if clip.is_none() {
-            r#"<span class="export-reason">Choose a clip to begin</span>"#
-        } else {
-            ""
-        };
-        panel.set_inner_html(&format!(
-            r#"<div class="export-summary">{summary_html}</div>
+            )
+        }
+        _ => r#"<div class="export-estimate"><span class="estimate-meta">Bring in a clip to get started.</span></div>"#.to_string(),
+    };
+    let disabled = if can_export { "" } else { " disabled" };
+    panel.set_inner_html(&format!(
+        r#"{summary_html}
 <button type="button" class="export-button" data-action="export-gif"{disabled} title="Export a GIF (⌘⏎)">
   {}
   <span>Export GIF</span>
   <kbd>⌘⏎</kbd>
-</button>
-{reason}"#,
-            icons::download(16)
-        ));
-    }
+</button>"#,
+        icons::download(16)
+    ));
 }
 
 fn render_toasts(s: &AppState) {
@@ -1174,28 +1363,30 @@ fn render_preview_full(state: &Rc<RefCell<AppState>>) {
         r#"<span class="preview-label">Preview</span>"#.to_string()
     };
 
-    let head_meta_html = if let Some(c) = clip {
-        let pb_icon = match s.settings.playback {
-            PlaybackMode::Forward => icons::arrow_right(12),
-            PlaybackMode::Reverse => icons::arrow_left(12),
-            PlaybackMode::Boomerang => icons::repeat2(12),
-        };
-        let spec = if let (true, Some(res)) = (show_result, result) {
+    // Playback direction + loop live next to the preview they affect. Output stats are shown
+    // once, in the export footer.
+    let head_meta_html = if clip.is_some() && !show_result {
+        let pb = s.settings.playback;
+        let btn = |mode: PlaybackMode, icon: String, label: &str, tip: &str| {
+            let on = pb == mode;
             format!(
-                "{} · {}",
-                format_dimensions(res.width, res.height),
-                format_bytes(res.file_size)
+                r#"<button type="button" role="radio" aria-checked="{on}" class="pb-btn{}" data-action="set-playback" data-value="{}" title="{tip}" aria-label="{label}">{icon}<span>{label}</span></button>"#,
+                if on { " is-active" } else { "" },
+                mode.as_str()
             )
-        } else {
-            let (ow, oh) = output_dimensions(c.width, c.height, &s.settings, crop);
-            format!("{} · {} fps", format_dimensions(ow, oh), s.settings.fps)
         };
+        let loop_on = s.settings.loop_forever;
         format!(
             r#"<div class="preview-head-meta">
-  <span class="playback-chip">{pb_icon}{}</span>
-  <span class="preview-spec">{spec}</span>
+  <div class="pb-control" role="radiogroup" aria-label="Playback direction">{}{}{}</div>
+  <button type="button" class="pb-loop{}" data-action="toggle-loop" aria-pressed="{loop_on}" title="{}" aria-label="Loop forever">{}<span>Loop</span></button>
 </div>"#,
-            s.settings.playback.label()
+            btn(PlaybackMode::Forward, icons::arrow_right(13), "Forward", "Play the selection in its original direction"),
+            btn(PlaybackMode::Reverse, icons::arrow_left(13), "Reverse", "Play the selection backwards"),
+            btn(PlaybackMode::Boomerang, icons::repeat2(13), "Boomerang", "Forward, then back. Doubles the GIF’s length."),
+            if loop_on { " is-on" } else { "" },
+            if loop_on { "Loops forever. Click to play once." } else { "Plays once. Click to loop forever." },
+            icons::infinity(14)
         )
     } else {
         String::new()
@@ -1887,6 +2078,7 @@ fn start_raf_loop(state: Rc<RefCell<AppState>>) {
     let g = f.clone();
 
     *g.borrow_mut() = Some(Closure::wrap(Box::new(move |now_ms: f64| {
+        maybe_save_library(&state, now_ms);
         let should_render_stopped = {
             let mut s = state.borrow_mut();
             let mut stopped = false;
@@ -2002,10 +2194,14 @@ fn import_files_list(state: Rc<RefCell<AppState>>, files: Vec<web_sys::File>) {
         let mut added: Vec<ClipAsset> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
 
+        let mut to_store: Vec<(String, web_sys::File)> = Vec::new();
         for file in supported {
             let id = state.borrow_mut().alloc_id("clip");
-            match media::import_file(file, id).await {
-                Ok(asset) => added.push(asset),
+            match media::import_file(file.clone(), id.clone()).await {
+                Ok(asset) => {
+                    to_store.push((id, file));
+                    added.push(asset);
+                }
                 Err(err) => errors.push(err),
             }
         }
@@ -2041,6 +2237,42 @@ fn import_files_list(state: Rc<RefCell<AppState>>, files: Vec<web_sys::File>) {
         }
 
         render_all(&state);
+
+        // Keep the files in this browser so the library survives a reload.
+        if !to_store.is_empty() {
+            let st = state.clone();
+            spawn_local(async move {
+                let mut failed: Option<String> = None;
+                for (id, file) in to_store {
+                    let key = crate::library::new_clip_key();
+                    match crate::library::put(&key, &file).await {
+                        Ok(()) => {
+                            let removed = {
+                                let mut s = st.borrow_mut();
+                                let still_here = s.clips.iter().any(|c| c.id == id);
+                                if still_here {
+                                    s.store_keys.insert(id, key.clone());
+                                }
+                                !still_here
+                            };
+                            // Removed while it was being saved.
+                            if removed {
+                                crate::library::delete(&key).await;
+                            }
+                        }
+                        Err(e) => failed = Some(format!("{}: {e}", file.name())),
+                    }
+                }
+                if let Some(detail) = failed {
+                    push_toast(
+                        &st,
+                        ToastKind::Info,
+                        "Couldn’t keep a clip for next time",
+                        Some(format!("{detail} It still works for this session.")),
+                    );
+                }
+            });
+        }
 
         if added_count > 0 {
             let title = if added_count == 1 {
@@ -2180,7 +2412,7 @@ fn start_export(state: Rc<RefCell<AppState>>) {
                 }
                 let s = state_prog.borrow();
                 sync_stage_overlays(&s);
-                sync_export_panel(&s, None, 0);
+                sync_export_panel(&s, None, 0, 0.0);
             },
         )
         .await;
@@ -2190,6 +2422,10 @@ fn start_export(state: Rc<RefCell<AppState>>) {
                 let detail = format!("{} · {}", exported.file_name, format_bytes(exported.file_size));
                 {
                     let mut s = state.borrow_mut();
+                    let raw = estimate_gif_bytes(exported.width, exported.height, exported.frame_count, &settings, 1.0);
+                    if raw > 0 && exported.file_size > 0 {
+                        s.size_calibration.insert(clip_id.clone(), exported.file_size as f64 / raw as f64);
+                    }
                     if let Some(old) = s.results.insert(clip_id.clone(), exported) {
                         let _ = Url::revoke_object_url(&old.blob_url);
                     }
@@ -2231,7 +2467,7 @@ fn cancel_export(state: &Rc<RefCell<AppState>>) {
             drop(s);
             let s = state.borrow();
             sync_stage_overlays(&s);
-            sync_export_panel(&s, None, 0);
+            sync_export_panel(&s, None, 0, 0.0);
         }
     }
 }
@@ -2327,6 +2563,10 @@ fn attach_listeners(state: Rc<RefCell<AppState>>) {
                             }
                             s.trims.remove(&value);
                             s.crops.remove(&value);
+                            s.captions.remove(&value);
+                            if let Some(key) = s.store_keys.remove(&value) {
+                                spawn_local(async move { crate::library::delete(&key).await });
+                            }
                             if let Some(res) = s.results.remove(&value) {
                                 let _ = Url::revoke_object_url(&res.blob_url);
                             }
@@ -2505,6 +2745,7 @@ fn attach_listeners(state: Rc<RefCell<AppState>>) {
                     }
                     persist_settings(&st);
                     sync_inspector(&st.borrow());
+                    render_preview_full(&st);
                 }
                 "set-width" => {
                     let w: u32 = value.parse().unwrap_or(0).clamp(0, 1600);
@@ -2515,8 +2756,32 @@ fn attach_listeners(state: Rc<RefCell<AppState>>) {
                             s.preview_mode = PreviewMode::Source;
                         }
                     }
-                    if let Some(inp) = by_id("gs-in-width").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
-                        inp.set_value(&if w == 0 { String::new() } else { w.to_string() });
+                    persist_settings(&st);
+                    sync_inspector(&st.borrow());
+                    render_preview_full(&st);
+                }
+                "set-quality" => {
+                    let preset = QualityPreset::from_str(&value);
+                    if preset == QualityPreset::Custom {
+                        // Custom is a state, not a preset: open Advanced to fine-tune.
+                        if let Some(sec) = by_id("gs-sec-advanced") {
+                            let _ = sec.set_attribute("open", "");
+                            sec.scroll_into_view();
+                        }
+                        return;
+                    }
+                    {
+                        let mut s = st.borrow_mut();
+                        preset.apply(&mut s.settings);
+                        if s.preview_mode == PreviewMode::Result {
+                            s.preview_mode = PreviewMode::Source;
+                        }
+                    }
+                    if let Some(inp) = by_id("gs-in-fps").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                        inp.set_value(&st.borrow().settings.fps.to_string());
+                    }
+                    if let Some(inp) = by_id("gs-in-colors").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                        inp.set_value(&st.borrow().settings.colors.to_string());
                     }
                     persist_settings(&st);
                     sync_inspector(&st.borrow());
@@ -2766,6 +3031,31 @@ fn attach_listeners(state: Rc<RefCell<AppState>>) {
             }
         }) as Box<dyn FnMut(Event)>);
         let _ = insp.add_event_listener_with_callback("input", cb.as_ref().unchecked_ref());
+        // Remember which sections are open. `toggle` doesn't bubble, so listen in capture.
+        let on_toggle = Closure::wrap(Box::new(move |_ev: Event| {
+            let open: Vec<String> = ["gs-sec-quality", "gs-sec-text", "gs-sec-captions", "gs-sec-advanced"]
+                .iter()
+                .filter(|id| by_id(id).map(|e| e.has_attribute("open")).unwrap_or(false))
+                .map(|id| id.to_string())
+                .collect();
+            settings::save_open_sections(&open);
+        }) as Box<dyn FnMut(Event)>);
+        let _ = insp.add_event_listener_with_callback_and_bool("toggle", on_toggle.as_ref().unchecked_ref(), true);
+        on_toggle.forget();
+        // Leaving the width field snaps it to the width that will really be exported.
+        let st_blur = state.clone();
+        let on_blur = Closure::wrap(Box::new(move |ev: Event| {
+            let is_width = ev
+                .target()
+                .and_then(|t| t.dyn_into::<Element>().ok())
+                .map(|e| e.id() == "gs-in-width")
+                .unwrap_or(false);
+            if is_width {
+                sync_inspector(&st_blur.borrow());
+            }
+        }) as Box<dyn FnMut(Event)>);
+        let _ = insp.add_event_listener_with_callback("focusout", on_blur.as_ref().unchecked_ref());
+        on_blur.forget();
         cb.forget();
     }
 
